@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /** Bedroom-mode sleep timer: puts the box to sleep, and CEC turns the Samsung off. */
 object Sleep {
@@ -35,7 +36,7 @@ object Sleep {
         am.cancel(pi)
         val end = if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("endsAt", end).apply()
-        if (minutes > 0) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, end, pi)
+        if (minutes > 0) Alarms.exact(ctx, end, pi)
     }
 
     /** After a reboot, re-arm a timer that was still running (alarms don't survive reboots). */
@@ -44,15 +45,38 @@ object Sleep {
         if (left > 0) set(ctx, left) else ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("endsAt", 0).apply()
     }
 
-    fun sleepNow(ctx: Context) {
+    /**
+     * Turns the box off (and with it, over HDMI-CEC, the TV). True if it worked. Without the
+     * sleep permission (Google TV can drop it after a system update) it presses the TV's power
+     * key instead, but only if the TV says "on", asked again right before the press: on a TV in
+     * standby that key would turn it on. (Samsung's remote has no separate "off" key that's sure
+     * to exist on this model, so it's the power key with that check.) [tries]: rounds of asking
+     * the TV first (the phone's "off" asks once). Network: call off the main thread.
+     */
+    fun sleepNow(ctx: Context, tries: Int = 3): Boolean {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("endsAt", 0).apply()
-        val dpm = ctx.getSystemService(DevicePolicyManager::class.java)
-        if (dpm.isAdminActive(ComponentName(ctx, SleepAdmin::class.java))) dpm.lockNow()
+        if (Health.adminActive(ctx)) {
+            try { ctx.getSystemService(DevicePolicyManager::class.java).lockNow(); Health.ok("sleep"); return true }
+            catch (e: SecurityException) { Log.w(TAG, "Sleep permission refused", e) }
+        }
+        val state = try { SamsungTv.powerState(ctx, tries) } catch (t: Throwable) { null }
+        if (state != "on") {
+            Log.w(TAG, "No sleep permission and the TV is ${state ?: "not answering"}: nothing to press")
+            Health.error("sleep", "no sleep permission, and the TV didn't answer as on")
+            return false
+        }
+        val ok = SamsungTv.pressKey(ctx, "KEY_POWER", waitSeconds = 15, onlyIfOn = true)
+        if (ok) Health.ok("sleep") else Health.error("sleep", "no sleep permission; the TV's power key didn't go through")
+        return ok
     }
+    private const val TAG = "JettSleep"
 }
 
 class SleepReceiver : BroadcastReceiver() {
-    override fun onReceive(ctx: Context, intent: Intent) { Sleep.sleepNow(ctx) }
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val done = goAsync()
+        Thread { try { Sleep.sleepNow(ctx) } catch (t: Throwable) { Log.w("JettSleep", "Sleep failed", t) } finally { done.finish() } }.start()
+    }
 }
 
 /** Undo step: `adb shell am broadcast -a com.jett.launcher.RELEASE_ADMIN -n com.jett.launcher/.AdminReleaseReceiver` */

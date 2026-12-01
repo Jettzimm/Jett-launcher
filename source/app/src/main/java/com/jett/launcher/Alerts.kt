@@ -1,6 +1,5 @@
 package com.jett.launcher
 
-import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -49,23 +48,29 @@ object Alerts {
     fun schedule(ctx: Context, minutes: Long) {
         val pi = PendingIntent.getBroadcast(ctx, 12, Intent(ctx, AlertReceiver::class.java).setAction(ACTION),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        ctx.getSystemService(AlarmManager::class.java)
-            .setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + minutes * 60_000L, pi)
+        if (Health.safeMode) return
+        Alarms.exact(ctx, System.currentTimeMillis() + minutes * 60_000L, pi)
     }
 
-    /** One check. Network: run off the main thread. Returns minutes until the next check (null = stop). */
-    fun check(ctx: Context): Long? {
+    /**
+     * One check. Network: run off the main thread. Returns minutes until the next check (null =
+     * stop). A league not fetched by [deadline] (epoch ms) is left for the next check.
+     */
+    fun check(ctx: Context, deadline: Long = Long.MAX_VALUE): Long? {
         if (!ctx.getSystemService(PowerManager::class.java).isInteractive) return null   // TV off: stop until it's on
         if (!AppSettings.alerts().optBoolean("on", true)) return 30L   // switched off in the phone app
         val games = LEAGUES.flatMap { key ->
             val lg = Config.LEAGUES.firstOrNull { it.key == key } ?: return@flatMap emptyList()
+            if (System.currentTimeMillis() + 15_000 > deadline) return@flatMap emptyList()   // one fetch can take ~14 s
             try { Sports.fetchLeague(lg) } catch (e: Exception) { emptyList() }
         }.filter { candidate(it) && it.seasonType != 1 }
         val prefs = ctx.getSharedPreferences("alerts", Context.MODE_PRIVATE)
-        games.filter { isClose(it) && !prefs.getBoolean("done_${it.id}", false) }.minByOrNull { it.start }?.let { g ->
-            prefs.edit().putBoolean("done_${g.id}", true).apply()
+        games.filter { isClose(it) && !prefs.contains("done_${it.id}") }.minByOrNull { it.start }?.let { g ->
+            // When it was shown, so old games can be forgotten after a month.
+            prefs.edit().putLong("done_${g.id}", System.currentTimeMillis()).apply()
             Handler(Looper.getMainLooper()).post { Banner.show(ctx.applicationContext, g) }
         }
+        prune(prefs)
         val now = java.time.Instant.now()
         return when {
             games.any { it.isLive } -> 2L
@@ -73,14 +78,27 @@ object Alerts {
             else -> 30L
         }
     }
+
+    /** Forgets games alerted more than 30 days ago (older versions stored true: dated now). */
+    private fun prune(prefs: android.content.SharedPreferences) {
+        val now = System.currentTimeMillis()
+        val e = prefs.edit()
+        for ((k, v) in prefs.all) if (k.startsWith("done_")) when {
+            v !is Long -> e.putLong(k, now)
+            Logic.expired(v, now) -> e.remove(k)
+        }
+        e.apply()
+    }
 }
 
 class AlertReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        if (intent.action != Alerts.ACTION) return
+        if (intent.action != Alerts.ACTION || Health.safeMode) return
         val pending = goAsync()
+        // One deadline for the whole check: Android allows a background broadcast about a minute.
+        val deadline = System.currentTimeMillis() + 40_000
         Thread {
-            try { Alerts.check(ctx)?.let { Alerts.schedule(ctx, it) } } catch (e: Exception) { Alerts.schedule(ctx, 10) }
+            try { Alerts.check(ctx, deadline)?.let { Alerts.schedule(ctx, it) } } catch (t: Throwable) { guard("alerts") { Alerts.schedule(ctx, 10) } }
             finally { pending.finish() }
         }.start()
     }
@@ -131,7 +149,7 @@ object Banner {
             root.isFocusable = true; root.requestFocus()
             root.alpha = 0f; root.translationX = px(60).toFloat()
             root.animate().alpha(1f).translationX(0f).setDuration(350).start()
-            handler.postDelayed({ hide(wm) }, 15_000)
+            handler.postDelayed({ if (view === root) hide(wm) }, 15_000)   // only this banner, not a newer one
         } catch (e: Exception) { view = null }
     }
 

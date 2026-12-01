@@ -236,8 +236,8 @@ nav.tabs button.on svg { color: var(--gold); }
 .pair { min-height: 100vh; display: flex; flex-direction: column; justify-content: center; padding: 0 8px 60px; }
 .pair .mark { font-family: var(--serif); font-size: 60px; font-weight: 500; line-height: .95; }
 .pair .mark em { font-family: var(--italic); font-style: italic; color: var(--gold); }
-.code { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 24px 0 18px; }
-.code input { text-align: center; font-family: var(--sans); font-size: 36px; font-weight: 300; height: 76px; border-radius: 16px; padding: 0; }
+.code { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin: 24px 0 18px; }
+.code input { text-align: center; font-family: var(--sans); font-size: 30px; font-weight: 300; height: 64px; border-radius: 14px; padding: 0; min-width: 0; }
 
 .bignum { font-family: var(--sans); font-weight: 300; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
 .xbtn { position: absolute; top: 12px; right: 14px; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,.08); color: var(--ink-2); font-size: 17px; }
@@ -345,6 +345,7 @@ let tvVolume = null, tvMuted = false;
 let STALE = false;     // away and the box hasn't answered: showing the last known state
 let UPDATING = false;  // away, opened on the saved state, asking the box for fresh news
 let stAt = Date.now(); // when ST arrived (the clock runs on from its time)
+let HEALTH = null;     // what's working on the box (permissions etc.)
 /* Away, the app opens on the last state it saw (the box may be asleep). */
 function cacheSave() { if (RELAY) try { store.set("jett.cache", JSON.stringify({ S, ST, CAT: CAT && { ...CAT, photos: [] }, at: stAt })); } catch (e) {} }
 function cacheLoad() { try { const c = JSON.parse(store.get("jett.cache") || "null"); if (c && c.S) { S = c.S; ST = c.ST; CAT = c.CAT; stAt = c.at || Date.now(); return true; } } catch (e) {} return false; }
@@ -430,7 +431,7 @@ function photoUrl(id, w) {
   if (RELAY) return `${w <= 240 ? "t" : "m"}/${encodeURIComponent(id)}.jpg`;
   return `/api/photo?id=${encodeURIComponent(id)}&w=${w}&k=${token}`;
 }
-const relayNote = e => e.message === "asleep" ? "The box didn't answer — it may be asleep" : e.message === "limit" ? "Too many messages today — try again later" : e.message === "offline" ? "No internet connection" : e.message === "toolong" ? "Too big to send from away — do this one at home" : "";
+const relayNote = e => /"clock"/.test(e.message) ? "Your phone's clock is off, so the box refused this. Set the phone's date & time to automatic, then try again." : e.message === "asleep" ? "The box didn't answer — it may be asleep" : e.message === "limit" ? "Too many messages today — try again later" : e.message === "offline" ? "No internet connection" : e.message === "toolong" ? "Too big to send from away — do this one at home" : "";
 
 async function api(path, body) {
   if (RELAY) return relayApi(path, body, body?.do === "key");
@@ -451,7 +452,10 @@ function save(path, val, quiet) {
   clearTimeout(saveT);
   saveT = setTimeout(async () => {
     const patch = JSON.parse(JSON.stringify(pending)); for (const k in pending) delete pending[k];
-    try { const r = await api("/api/settings", patch); S = r.settings; cacheSave(); if (!quiet) toast("Saved"); refreshState(); }
+    try { const r = await api("/api/settings", patch); S = r.settings; cacheSave();
+      // From away: anything changed on the TV since this was sent stays as the TV has it.
+      if (r.notApplied && r.notApplied.length) toast("Saved — except what was changed on the TV since", true); else if (!quiet) toast("Saved");
+      refreshState(); }
     catch (e) {
       // Away: the change waits on the relay (12 h) and the box applies it when it wakes.
       if (e.message === "asleep") { cacheSave(); toast("Sent. The box isn't answering — it'll apply this next time it checks in."); }
@@ -519,6 +523,29 @@ function header(eyebrow, title) {
 }
 function swHtml(id, on, label) { return `<label class="sw"><input type="checkbox" id="${id}" ${on ? "checked" : ""} aria-label="${esc(label || id)}"><span></span></label>`; }
 
+/* Something on the box needs attention: a lost permission, safe mode, scores or the update feed
+   not loading, a recent error, or a change from away that wasn't applied. */
+function healthNote(h) {
+  if (!h) return "";
+  const out = [];
+  const miss = [h.overlay === false && "the Sunday auto-switch can't pop up over other apps",
+    h.exactAlarms === false && "wake-ups may be late or skipped"].filter(Boolean);
+  if (miss.length) out.push(`${miss.join("; ")}. Re-run the setup commands in the README (step 4).`);
+  if (h.admin === false) out.push("The sleep permission is missing, so turning off uses the TV's power key instead (only works while the TV answers on Wi-Fi). Re-run step 4 in the README to fix it.");
+  if (h.safeMode) out.push("The box hit repeated crashes, so the sports bar, game switching, alerts, photo downloads and away-from-home are paused. They come back by themselves after 30 quiet minutes, or with the next update.");
+  const a = h.areas || {};
+  const m = nyNow().getMonth() + 1;
+  const espn = a.espn;
+  if ((m >= 9 || m <= 2) && espn && espn.okAgoMin !== null && espn.okAgoMin > 1440) out.push(`Scores haven't loaded for ${Math.round(espn.okAgoMin / 60)} hours.`);
+  if (h.feedAgoMin !== null && h.feedAgoMin !== undefined && h.feedAgoMin > 2880) out.push(`Updates and channel codes haven't loaded for ${Math.round(h.feedAgoMin / 1440)} days.`);
+  const recent = Object.entries(a).filter(([k, v]) => v.error && v.errorAgoMin !== null && v.errorAgoMin < 1440 && (v.okAgoMin === null || v.errorAgoMin < v.okAgoMin)).slice(0, 3);
+  const AREA = { tv: "TV", wake: "Wake-up", espn: "Scores", feed: "Updates", photos: "Photos", sleep: "Turn-off", autoswitch: "Game switch", crash: "Crash" };
+  if (recent.length) out.push("Recent problems: " + recent.map(([k, v]) => `${AREA[k] || k}: ${v.error}`).join("; ") + ".");
+  const r = h.relayLast;
+  if (r && r.result !== "applied" && r.agoMin !== null && r.agoMin < 1440) out.push(`A change sent from away was ${r.result === "rejected" ? "not applied" : r.result}${r.reason ? ": " + r.reason : ""}.`);
+  return out.length ? `<div class="card asleepnote mt16"><b>Needs attention on the box</b><span>${esc(out.join(" "))}</span></div>` : "";
+}
+
 /* ------------------------------------------------------------ NOW */
 function viewNow() {
   const tvOn = !!ST?.tvOn;
@@ -528,6 +555,7 @@ function viewNow() {
   const v = div(`
     ${header(nyNow().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" }), `${greet()}, <em>${esc(get("name", "Jett"))}</em>`)}
     ${STALE ? `<div class="card asleepnote mt16"><b>The box isn't answering</b><span>Probably asleep (or the home internet is down). Showing what it last reported${stAt ? ", " + new Date(stAt).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" }) : ""}. Changes still save — the box picks them up the next time it checks in (it tries every 15 minutes).</span><button class="btn mt12" id="recheck">Check again</button></div>` : ""}
+    ${healthNote(HEALTH)}
     <div class="${STALE ? "stale" : ""}">
     ${tvOn ? `<div class="hero" id="hero" style="background-image:url('${RELAY ? (ST.nowPhoto ? photoUrl(ST.nowPhoto.id, 900) : "") : `/api/now.jpg?t=${encodeURIComponent(ST.nowPhoto?.id || "")}&k=${token}`}')">
         ${photo?.caption ? `<div class="cap">${esc(photo.caption)}</div>` : ""}
@@ -1132,6 +1160,7 @@ function viewHome() {
       <div class="item"><div class="label"><b>Add to your home screen</b><span>In Safari: Share → Add to Home Screen. Opens like an app.</span></div></div>
       <div class="item"><div class="label"><b>Connection</b><span class="num">${RELAY ? "Anywhere (relay)" : esc(location.host) + " · home Wi-Fi"}</span></div></div>
       <div class="item"><div class="label"><b>Version</b><span>${esc(ST?.version || "")}</span></div></div>
+      ${RELAY ? "" : `<div class="item"><div class="label"><b>Re-learn the TV</b><span>${HEALTH?.relearning ? "Looking for the TV… keep it on" : HEALTH?.tvName ? "Now: " + esc(HEALTH.tvName) + ". Only after replacing the TV" : "Only after replacing the TV: the box looks for it on the Wi-Fi again"}</span></div><button class="chip" id="relearn">Re-learn</button></div>`}
       <div class="item"><div class="label"><b>Forget this phone</b><span>${RELAY ? "Clears it here. Delete the home-screen icon too (it holds the key), or use Make a new key at home" : "You'll need a new code from the TV"}</span></div><button class="chip" id="unpair">Forget</button></div>
     </div>`);
   $("#wx", v).onchange = e => save("home.weather", e.target.checked);
@@ -1142,6 +1171,7 @@ function viewHome() {
     if (RELAY) { store.del("jett.relay"); store.del("jett.cache"); location.replace(location.pathname); return; }
     try { await api("/api/unpair", {}); } catch (e) {} token = ""; store.del("jett.token"); renderPair();
   };
+  if ($("#relearn", v)) $("#relearn", v).onclick = () => { if (confirm("Only do this if the TV was replaced. Look for the TV again?")) act({ do: "relearnTv" }, "Looking for the TV — make sure it's on").catch(() => {}); };
   if ($("#anyw", v)) $("#anyw", v).onclick = () => anywhereSheet();
   return v;
 }
@@ -1203,14 +1233,14 @@ function renderPair(msg) {
     <div id="step1"><button class="btn gold block mt16" id="showcode">Show a code on the TV</button>
       <p class="tiny mt12">Make sure your phone is on your home Wi-Fi.</p></div>
     <div id="step2" hidden>
-      <p class="mt16">Type the 4 digits shown on the TV.</p>
-      <div class="code">${[0, 1, 2, 3].map(i => `<input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit ${i + 1}" data-i="${i}">`).join("")}</div>
+      <p class="mt16">Type the 6 digits shown on the TV.</p>
+      <div class="code">${[0, 1, 2, 3, 4, 5].map(i => `<input inputmode="numeric" pattern="[0-9]*" maxlength="1" aria-label="Digit ${i + 1}" data-i="${i}">`).join("")}</div>
       <button class="btn ghost block" id="again">Show a new code</button>
     </div>
     ${msg ? `<p class="tiny mt12" style="color:#ffb4ad">${esc(msg)}</p>` : ""}
   </div>`;
   const start = async () => {
-    try { const r = await fetch("/api/pair/start", { method: "POST" }).then(r => r.json());
+    try { const r = await fetch("/api/pair/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(r => r.json());
       if (r.error === "tvoff") { toast("Turn the TV on first — the code shows on screen", true); return; }
       if (r.error === "wait") { toast("Give it 30 seconds, then ask for a new code", true); return; }
       if (r.error === "locked") { toast("Too many wrong codes. Try again in 10 minutes.", true); return; }
@@ -1220,7 +1250,7 @@ function renderPair(msg) {
   $("#showcode").onclick = start; $("#again").onclick = start;
   const ins = [...el.querySelectorAll(".code input")];
   ins.forEach((inp, i) => {
-    inp.oninput = () => { inp.value = inp.value.replace(/\D/g, "").slice(-1); if (inp.value && i < 3) ins[i + 1].focus(); if (ins.every(x => x.value)) submit(); };
+    inp.oninput = () => { inp.value = inp.value.replace(/\D/g, "").slice(-1); if (inp.value && i < ins.length - 1) ins[i + 1].focus(); if (ins.every(x => x.value)) submit(); };
     inp.onkeydown = e => { if (e.key === "Backspace" && !inp.value && i > 0) ins[i - 1].focus(); };
   });
   const submit = async () => {
@@ -1241,8 +1271,8 @@ async function refreshState() {
   try {
     const r = await api("/api/state");
     // Redraw only when something changed (not every 15 s), so nothing flickers or loses its place.
-    const sig = JSON.stringify([r.settings, { ...r.status, time: 0 }]);
-    const first = !ST, wasStale = STALE; S = r.settings; ST = r.status; stAt = Date.now(); STALE = false; setSky(); cacheSave();
+    const sig = JSON.stringify([r.settings, { ...r.status, time: 0 }, healthNote(r.health)]);
+    const first = !ST, wasStale = STALE; S = r.settings; ST = r.status; HEALTH = r.health || null; stAt = Date.now(); STALE = false; setSky(); cacheSave();
     if (sig === lastSig && !first && !wasStale) return;
     // Mark it seen only once it's on screen (a change made while a sheet is open shows after).
     if (first || !sheetEl) { if (!document.activeElement || !document.activeElement.matches("input[type=range],input[type=text],select")) { render(); lastSig = sig; } }
@@ -1262,8 +1292,8 @@ async function boot() {
     const [st, cat, photos] = await Promise.all([
       api("/api/state"), api(RELAY ? "/api/catalog?lite=1" : "/api/catalog"),
       RELAY ? fetch("photos.json").then(r => r.json()).catch(() => []) : null]);
-    S = st.settings; ST = st.status; stAt = Date.now(); STALE = false; UPDATING = false; CAT = cat; if (photos) CAT.photos = photos; setSky(); cacheSave();
-    lastSig = JSON.stringify([S, { ...ST, time: 0 }]);
+    S = st.settings; ST = st.status; HEALTH = st.health || null; stAt = Date.now(); STALE = false; UPDATING = false; CAT = cat; if (photos) CAT.photos = photos; setSky(); cacheSave();
+    lastSig = JSON.stringify([S, { ...ST, time: 0 }, healthNote(HEALTH)]);
     renderTabs(); render(!cached);
   } catch (e) {
     if (e.message === "pair") return;

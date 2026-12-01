@@ -15,53 +15,58 @@ import android.os.Looper
 class JettApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Every part on its own: one failing must never crash-loop the home screen, and must never
+        // stop the update check being planned (it's how a fixed version gets here).
+        Health.init(this)
+        guard("crash-loop guard") { Health.startGuard(this) }
         Rules.appContext = applicationContext
         AppSettings.app = applicationContext
-        try { AppSettings.migrate(applicationContext) } catch (e: Exception) { android.util.Log.w("JettApp", "settings migrate", e) }
+        guard("update check") {
+            // If Android closed the app between an alarm firing and its re-arm, restart the chain
+            // (only when none is pending, so a planned check isn't moved).
+            val p = getSharedPreferences("alarms", Context.MODE_PRIVATE)
+            if (p.getLong("update", 0) < System.currentTimeMillis() - 2 * 60_000L) Updater.scheduleDaily(this)
+        }
+        guard("settings migrate") { AppSettings.migrate(applicationContext) }
         // The phone control app (served by the box on the home Wi-Fi).
-        try { ControlServer.start(applicationContext) } catch (e: Exception) { android.util.Log.w("JettApp", "control server", e) }
-        try { Relay.start(applicationContext) } catch (e: Exception) { android.util.Log.w("JettApp", "relay", e) }
+        guard("control server") { ControlServer.start(applicationContext) }
+        guard("relay") { Relay.init(applicationContext); if (!Health.safeMode) Relay.start(applicationContext) }
         // Started in the background (alarm, job) with the TV off: bring the home screen back so
         // Android treats the launcher as the active home app (and keeps TV-on signals flowing).
-        try { if (!getSystemService(android.os.PowerManager::class.java).isInteractive) HomeRestore.run(this) }
-        catch (e: Exception) { }
-        // If Android closed the app between an alarm firing and its re-arm, restart the chains
-        // (only when none is pending, so a planned kickoff check isn't moved).
-        try {
+        guard("home restore") { if (!getSystemService(android.os.PowerManager::class.java).isInteractive) HomeRestore.run(this) }
+        if (!Health.safeMode) guard("nfl check") {
             val p = getSharedPreferences("alarms", Context.MODE_PRIVATE)
-            val stale = System.currentTimeMillis() - 2 * 60_000L
-            if (p.getLong("nfl", 0) < stale) Rules.scheduleNflCheck(this)
-            if (p.getLong("update", 0) < stale) Updater.scheduleDaily(this)
-        } catch (e: Exception) { }
-        registerReceiver(object : BroadcastReceiver() {
+            if (p.getLong("nfl", 0) < System.currentTimeMillis() - 2 * 60_000L) Rules.scheduleNflCheck(this)
+        }
+        guard("tv on/off listener") { registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 when (i.action) {
                     // No goAsync here: TV on/off are foreground broadcasts with a 10 s limit, and the
                     // work runs on its own thread anyway.
                     Intent.ACTION_SCREEN_ON -> {
-                        try { HomeReturn.onScreenOn(c) } catch (e: Exception) { }
-                        PowerOn.onWake(c); Alerts.schedule(c, 1)
+                        guard("home return") { HomeReturn.onScreenOn(c) }
+                        if (!Health.safeMode) { guard("power-on rules") { PowerOn.onWake(c) }; guard("alerts") { Alerts.schedule(c, 1) } }
                     }
                     // TV just went off: a downloaded update installs now, unseen.
                     Intent.ACTION_SCREEN_OFF -> {
                         // In a few minutes, put whatever app is open behind the home screen.
-                        try { HomeReturn.onScreenOff(c) } catch (e: Exception) { }
-                        try { WakeUp.onScreenOff(c) } catch (e: Exception) { }
+                        guard("home return") { HomeReturn.onScreenOff(c) }
+                        guard("wake-up stop") { WakeUp.onScreenOff(c) }
                         // Hold a wakelock so the box doesn't suspend mid-install. Never let this
                         // crash the app (it's the TV-on listener too).
-                        try {
+                        guard("screen-off install") {
                             val wl = c.getSystemService(android.os.PowerManager::class.java)
                                 .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "jett:update")
                             wl.acquire(3 * 60_000L)
                             Thread {
-                                try { Updater.installIfReady(c) } catch (e: Exception) { }
+                                try { Updater.installIfReady(c) } catch (t: Throwable) { }
                                 finally { if (wl.isHeld) wl.release() }
                             }.start()
-                        } catch (e: Exception) { android.util.Log.w("JettApp", "screen-off", e) }
+                        }
                     }
                 }
             }
-        }, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) })
+        }, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF) }) }
     }
 }
 
@@ -78,26 +83,28 @@ object PowerOn {
         if (now - lastHandled < 30_000) return   // one check per power-on
         lastHandled = now
         val app = ctx.applicationContext
-        Thread {
-            // Wi-Fi can take a few seconds to come back after wake; retry briefly.
-            var target: AutoTarget? = null
-            val started = System.currentTimeMillis()
-            for (attempt in 0 until 4) {
-                if (attempt > 0 && System.currentTimeMillis() - started > 30_000) break
-                Rules.lastFetchFailed = false
-                target = try { Rules.current() } catch (e: Exception) { null }
-                // Only retry when ESPN couldn't be reached (Wi-Fi still reconnecting after wake).
-                if (target != null || !Rules.lastFetchFailed) break
-                Thread.sleep(4000)
-            }
-            target ?: return@Thread
-            // Already offered (or dismissed with Back) today: don't ask again.
-            if (Rules.alreadyDone(app, target, Rules.today())) return@Thread
-            // TV turned back off while we were checking: offer it next time instead.
-            if (!pm.isInteractive || System.currentTimeMillis() - now > 60_000) return@Thread
-            try { Updater.refreshIfOlder(app, 20 * 60_000L) } catch (e: Exception) { }
-            Rules.markDone(app, target, Rules.today())   // so the Sunday poller doesn't repeat it
-            Handler(Looper.getMainLooper()).post { Rules.showCountdown(app, target) }
-        }.start()
+        Thread { try { check(app, pm, now) } catch (t: Throwable) { android.util.Log.w("JettApp", "power-on rules", t) } }.start()
+    }
+
+    private fun check(app: Context, pm: android.os.PowerManager, now: Long) {
+        // Wi-Fi can take a few seconds to come back after wake; retry briefly.
+        var target: AutoTarget? = null
+        val started = System.currentTimeMillis()
+        for (attempt in 0 until 4) {
+            if (attempt > 0 && System.currentTimeMillis() - started > 30_000) break
+            Rules.lastFetchFailed = false
+            target = try { Rules.current() } catch (e: Exception) { null }
+            // Only retry when ESPN couldn't be reached (Wi-Fi still reconnecting after wake).
+            if (target != null || !Rules.lastFetchFailed) break
+            Thread.sleep(4000)
+        }
+        target ?: return
+        // Already offered (or dismissed with Back) today: don't ask again.
+        if (Rules.alreadyDone(app, target, Rules.today())) return
+        // TV turned back off while we were checking: offer it next time instead.
+        if (!pm.isInteractive || System.currentTimeMillis() - now > 60_000) return
+        try { Updater.refreshIfOlder(app, 20 * 60_000L) } catch (e: Exception) { }
+        Rules.markDone(app, target, Rules.today())   // so the Sunday poller doesn't repeat it
+        Handler(Looper.getMainLooper()).post { Rules.showCountdown(app, target) }
     }
 }

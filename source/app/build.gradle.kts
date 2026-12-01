@@ -13,8 +13,8 @@ android {
         applicationId = "com.jett.launcher"
         minSdk = 28
         targetSdk = 34
-        versionCode = 57
-        versionName = "5.3"
+        versionCode = 58
+        versionName = "5.4"
     }
 
     // Fixed signing key so every version installs over the last one. The key and its password

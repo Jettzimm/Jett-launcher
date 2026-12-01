@@ -114,7 +114,8 @@ object PhotoLibrary {
             }
         }
         val done = failures == 0 && !skipped
-        prefs.edit().putInt("syncedVersion", version).putBoolean("complete", done).apply()
+        prefs.edit().putInt("syncedVersion", version).putBoolean("complete", done).putLong("syncedAt", System.currentTimeMillis()).apply()
+        if (done) Health.ok("photos") else Health.error("photos", "$failures photos failed to download")
         return done
     }
 
@@ -147,10 +148,11 @@ class PhotoSyncJob : JobService() {
     @Volatile private var current: java.util.concurrent.atomic.AtomicBoolean? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
+        if (Health.safeMode) return false   // safe mode: no downloads (tried again once it's left)
         val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
         current = stopped
         Thread {
-            val ok = try { PhotoLibrary.sync(this, stopped) } catch (e: Exception) { false } finally { PhotoIndex.invalidate() }
+            val ok = try { PhotoLibrary.sync(this, stopped) } catch (t: Throwable) { Log.w("JettPhotos", "Sync failed", t); false } finally { PhotoIndex.invalidate() }
             if (!stopped.get()) jobFinished(params, !ok)
         }.start()
         return true

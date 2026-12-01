@@ -79,11 +79,13 @@ object ControlCore {
     /**
      * The next ON, SWITCH and OFF moments after [now] (each may be null). [after] is how far
      * past [now] to look from: 0 normally; a minute when re-planning from an alarm that just
-     * fired, so it isn't armed again.
+     * fired, so it isn't armed again. Looks a whole year ahead, so even a long run of skipped
+     * days (a holiday) still finds the next morning.
      */
     fun nextEvents(wake: JSONObject, now: ZonedDateTime, zone: ZoneId, afterSeconds: Long = 0): Map<Step, Event> {
         val out = HashMap<Step, Event>()
-        for (i in 0..8) {
+        if (!wake.optBoolean("enabled", true)) return out
+        for (i in 0..LOOKAHEAD_DAYS) {
             val d = now.toLocalDate().plusDays(i.toLong())
             val m = planFor(wake, d) ?: continue
             fun at(t: LocalTime) = d.atTime(t).atZone(zone)
@@ -97,6 +99,8 @@ object ControlCore {
         }
         return out
     }
+
+    const val LOOKAHEAD_DAYS = 400
 
     /**
      * Bedtime: the next moment the TV should turn itself off. Days are evenings ("5" = Friday
@@ -139,13 +143,222 @@ object ControlCore {
 
     // ------------------------------------------------------------------ sports bar windows
 
-    /** Days spec "1-5", "6,7", "1-7" (1 = Monday). */
-    fun days(spec: String): Set<DayOfWeek> = spec.split(',').flatMap { part ->
+    /**
+     * Days spec "1-5", "6,7", "1-7" (1 = Monday). A part outside 1–7 is ignored before it's
+     * expanded (so "1-2000000000" can't build a two-billion-long list).
+     */
+    fun days(spec: String): Set<DayOfWeek> = spec.take(64).split(',').flatMap { part ->
         val p = part.trim()
         try {
-            if ('-' in p) { val (a, b) = p.split('-').map { it.trim().toInt() }; (a..b).toList() } else listOf(p.toInt())
+            if ('-' in p) {
+                val (a, b) = p.split('-').map { it.trim().toInt() }
+                if (a in 1..7 && b in 1..7 && a <= b) (a..b).toList() else emptyList()
+            } else listOf(p.toInt())
         } catch (e: Exception) { emptyList() }
     }.filter { it in 1..7 }.map { DayOfWeek.of(it) }.toSet()
+
+    private val DAYS_SPEC = Regex("\\s*[1-7](\\s*-\\s*[1-7])?(\\s*,\\s*[1-7](\\s*-\\s*[1-7])?)*\\s*")
+    private val TIME = Regex("([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?")
+    private val DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
+
+    // ------------------------------------------------------------------ settings check
+
+    /**
+     * Why a settings change from the phone can't be saved, or null if it's fine. Checks the
+     * shape and the values (times "HH:MM", volume 0–100 or -1, day lists, sensible numbers),
+     * so a bad save is turned away instead of quietly breaking the mornings. Null always means
+     * "back to the default" (a whole section too) and is allowed; unknown keys are left alone.
+     */
+    fun settingsError(patch: JSONObject): String? {
+        for (k in patch.keys()) if (k in SECTIONS && !patch.isNull(k) && patch.get(k) !is JSONObject) return "bad $k"
+        patch.optJSONObject("wake")?.let { w ->
+            bool(w, "enabled")?.let { return "wake.$it" }
+            obj(w, "week")?.let { return "wake.$it" }
+            w.optJSONObject("week")?.let { week ->
+                for (d in week.keys()) {
+                    if (d !in setOf("1", "2", "3", "4", "5", "6", "7")) return "wake.week.$d"
+                    planError(week, d)?.let { return "wake.week.$d.$it" }
+                }
+            }
+            obj(w, "overrides")?.let { return "wake.$it" }
+            w.optJSONObject("overrides")?.let { ov ->
+                for (d in ov.keys()) {
+                    if (!d.matches(DATE) || (try { LocalDate.parse(d) } catch (e: Exception) { null }) == null) return "wake.overrides.$d"
+                    planError(ov, d)?.let { return "wake.overrides.$d.$it" }
+                }
+            }
+        }
+        patch.optJSONObject("night")?.let { n ->
+            bool(n, "on")?.let { return "night.$it" }
+            time(n, "time", allowEmpty = false)?.let { return "night.$it" }
+            days(n, "days")?.let { return "night.$it" }
+        }
+        patch.optJSONObject("bar")?.let { b ->
+            int(b, "minutesBefore", 0..1440)?.let { return "bar.$it" }
+            int(b, "cfbTopN", 1..25)?.let { return "bar.$it" }
+            for (k in listOf("bigTen", "morningShows")) bool(b, k)?.let { return "bar.$it" }
+            strings(b, "idleChannels")?.let { return "bar.$it" }
+            obj(b, "leagues")?.let { return "bar.$it" }
+            obj(b, "teams")?.let { return "bar.$it" }
+            b.optJSONObject("teams")?.let { t -> for (k in t.keys()) strings(t, k)?.let { return "bar.teams.$it" } }
+            val wins = b.opt("windows")
+            if (wins != null && wins != JSONObject.NULL) {
+                if (wins !is JSONArray || wins.length() > 50) return "bar.windows"
+                for (i in 0 until wins.length()) {
+                    val w = wins.opt(i) as? JSONObject ?: return "bar.windows.$i"
+                    time(w, "start", allowEmpty = false)?.let { return "bar.windows.$i.$it" }
+                    time(w, "end", allowEmpty = false)?.let { return "bar.windows.$i.$it" }
+                    days(w, "days")?.let { return "bar.windows.$i.$it" }
+                    strings(w, "channels")?.let { return "bar.windows.$i.$it" }
+                    for (k in listOf("on", "games")) bool(w, k)?.let { return "bar.windows.$i.$it" }
+                }
+            }
+        }
+        patch.optJSONObject("alerts")?.let { a ->
+            bool(a, "on")?.let { return "alerts.$it" }
+            int(a, "topRank", 1..25)?.let { return "alerts.$it" }
+            int(a, "footballMargin", 0..50)?.let { return "alerts.$it" }
+            int(a, "hockeyMargin", 0..10)?.let { return "alerts.$it" }
+        }
+        patch.optJSONObject("auto")?.let { a -> for (k in a.keys()) bool(a, k)?.let { return "auto.$it" } }
+        patch.optJSONObject("backdrop")?.let { b ->
+            int(b, "rotateMin", 1..120)?.let { return "backdrop.$it" }
+            int(b, "idleSec", 15..86_400)?.let { return "backdrop.$it" }
+            int(b, "shade", 0..100)?.let { return "backdrop.$it" }
+            for (k in listOf("captions", "matchTime", "favoritesOnly")) bool(b, k)?.let { return "backdrop.$it" }
+            for (k in listOf("places", "hidden", "favorites")) strings(b, k, max = 5000)?.let { return "backdrop.$it" }
+        }
+        patch.optJSONObject("home")?.let { h ->
+            bool(h, "weather")?.let { return "home.$it" }
+            int(h, "sleepFrom", 0..23)?.let { return "home.$it" }
+            for (k in listOf("appOrder", "hiddenApps")) strings(h, k)?.let { return "home.$it" }
+        }
+        return null
+    }
+
+    /** One morning plan (a weekday or a one-off date). */
+    private fun planError(parent: JSONObject, key: String): String? {
+        val v = parent.opt(key)
+        if (v == null || v == JSONObject.NULL) return null
+        val p = v as? JSONObject ?: return "plan"
+        bool(p, "on")?.let { return it }
+        // A morning that's on needs its turn-on time.
+        if (p.optBoolean("on", false) && (absent(p, "time") || time(p, "time", allowEmpty = false) != null)) return "time"
+        for (k in listOf("time", "switchAt", "off")) time(p, k, allowEmpty = true)?.let { return it }
+        for (k in listOf("volume", "switchVolume")) volume(p, k)?.let { return it }
+        for (k in listOf("content", "switchTo")) {
+            val s = p.opt(k)
+            if (s != null && s != JSONObject.NULL && (s !is String || s.length > 200)) return k
+        }
+        return null
+    }
+
+    private fun absent(o: JSONObject, k: String) = !o.has(k) || o.isNull(k)
+    private fun bool(o: JSONObject, k: String) = if (absent(o, k) || o.get(k) is Boolean) null else k
+    private fun obj(o: JSONObject, k: String) = if (absent(o, k) || o.get(k) is JSONObject) null else k
+    private fun whole(o: JSONObject, k: String): Long? {
+        val n = o.get(k) as? Number ?: return null
+        val d = n.toDouble()
+        return if (d == Math.floor(d) && !d.isInfinite()) d.toLong() else null
+    }
+    private fun int(o: JSONObject, k: String, range: IntRange) =
+        if (absent(o, k) || whole(o, k)?.let { it in range.first..range.last } == true) null else k
+    private fun volume(o: JSONObject, k: String) =
+        if (absent(o, k) || whole(o, k)?.let { it == -1L || it in 0..100 } == true) null else k
+    private fun time(o: JSONObject, k: String, allowEmpty: Boolean): String? {
+        if (absent(o, k)) return null
+        val s = o.get(k) as? String ?: return k
+        return if ((allowEmpty && s.isEmpty()) || s.matches(TIME)) null else k
+    }
+    private fun days(o: JSONObject, k: String): String? {
+        if (absent(o, k)) return null
+        val s = o.get(k) as? String ?: return k
+        return if (daysSpecOk(s)) null else k
+    }
+
+    /** A valid days spec: "1-5", "6,7", "1,3-4"; each range low to high ("7-1" isn't one). */
+    fun daysSpecOk(s: String) = s.length <= 64 && s.matches(DAYS_SPEC) && s.split(',').all { part ->
+        val ends = part.split('-').map { it.trim().toInt() }
+        ends.size == 1 || ends[0] <= ends[1]
+    }
+    private fun strings(o: JSONObject, k: String, max: Int = 200): String? {
+        if (absent(o, k)) return null
+        val a = o.get(k) as? JSONArray ?: return k
+        if (a.length() > max) return k
+        for (i in 0 until a.length()) { val s = a.opt(i); if (s !is String || s.length > 200) return k }
+        return null
+    }
+
+    // ------------------------------------------------------------------ settings change times
+
+    /**
+     * The settings a change touches, as paths: "bar.cfbTopN", "wake.week.3", "wake.overrides.2026-12-01",
+     * or a whole section ("night") when it's reset. Mornings are tracked per day, everything else
+     * per setting, so a change from away to Tuesday's morning doesn't clash with one made at
+     * home to Friday's.
+     */
+    fun settingPaths(patch: JSONObject): List<String> {
+        val out = ArrayList<String>()
+        for (s in patch.keys()) {
+            val v = patch.opt(s)
+            if (v !is JSONObject) { out += s; continue }
+            for (k in v.keys()) {
+                val sub = v.opt(k)
+                if (s == "wake" && (k == "week" || k == "overrides") && sub is JSONObject) for (d in sub.keys()) out += "$s.$k.$d"
+                else out += "$s.$k"
+            }
+        }
+        return out
+    }
+
+    private fun overlaps(a: String, b: String) = a == b || a.startsWith("$b.") || b.startsWith("$a.")
+
+    /**
+     * Splits a change made at [at] (epoch ms) into what can be applied and the paths that were
+     * changed on the box more recently ([changed]: path → when), which are left out.
+     */
+    fun splitStale(patch: JSONObject, changed: Map<String, Long>, at: Long): Pair<JSONObject, List<String>> {
+        val stale = settingPaths(patch).filter { p -> changed.any { (q, t) -> t > at && overlaps(p, q) } }
+        if (stale.isEmpty()) return patch to stale
+        val out = JSONObject(patch.toString())
+        for (p in stale) {
+            val parts = p.split('.', limit = 3)
+            var o: JSONObject = out
+            for (i in 0 until parts.size - 1) o = o.optJSONObject(parts[i]) ?: break
+            o.remove(parts.last())
+        }
+        // Drop what's left empty, so nothing is "changed" by an empty object.
+        fun prune(o: JSONObject) {
+            for (k in o.keys().asSequence().toList()) (o.opt(k) as? JSONObject)?.let { prune(it); if (it.length() == 0) o.remove(k) }
+        }
+        prune(out)
+        return out to stale
+    }
+
+    /**
+     * Records that [paths] changed at [at]: each keeps its newest time, never later than [now]
+     * (a phone clock running fast mustn't block the box's own changes). Times older than
+     * [keepMs] are forgotten (relayed changes older than 12 hours are refused anyway).
+     */
+    fun recordChanges(changed: MutableMap<String, Long>, paths: List<String>, at: Long, now: Long, keepMs: Long = 13 * 3600_000L) {
+        val t = minOf(at, now)
+        for (p in paths) changed[p] = maxOf(changed[p] ?: 0L, t)
+        changed.entries.removeAll { now - it.value > keepMs }
+    }
+
+    // ------------------------------------------------------------------ server gates
+
+    /** Pairing must be sent as JSON: a web page elsewhere can't do that without asking first (CORS). */
+    fun pairingAllowed(contentType: String?) = contentType?.substringBefore(';')?.trim()?.equals("application/json", true) == true
+
+    /** Paths that take the token as ?k= (images: an <img> can't send headers). */
+    val IMAGE_PATHS = setOf("/api/photo", "/api/now.jpg", "/api/appicon")
+
+    /** The token a request carries: its header, or ?k= for images only. */
+    fun token(path: String, header: String?, queryK: String?) = header ?: queryK?.takeIf { path in IMAGE_PATHS }
+
+    /** The settings sections (each must stay an object). */
+    val SECTIONS = setOf("wake", "bar", "alerts", "auto", "backdrop", "night", "home")
 
     /** Channels for the first custom bar window covering [now], or null if none does. */
     fun barWindow(bar: JSONObject, now: ZonedDateTime): JSONObject? {
@@ -244,7 +457,7 @@ object ControlCore {
     }
 
     private val REASON = mapOf(200 to "OK", 204 to "No Content", 304 to "Not Modified", 400 to "Bad Request",
-        401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 405 to "Method Not Allowed", 409 to "Conflict",
+        202 to "Accepted", 401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 405 to "Method Not Allowed", 409 to "Conflict", 410 to "Gone", 415 to "Unsupported Media Type",
         429 to "Too Many Requests", 500 to "Internal Server Error")
 
     fun writeResponse(out: OutputStream, r: Response) {

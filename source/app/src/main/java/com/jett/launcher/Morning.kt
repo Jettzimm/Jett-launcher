@@ -24,15 +24,19 @@ object Morning {
     }
 
     /** Which mode applies right now. Network call on weekends — call off the main thread. */
-    private var cachedDay: java.time.LocalDate? = null
-    private var cachedMode: Config.MorningMode? = null
+    private var cached: Pair<java.time.LocalDate, Config.MorningMode>? = null
+    private val lock = Any()
 
-    /** Cached per day once the season check succeeds (one network call a day). */
-    @Synchronized fun mode(now: ZonedDateTime): Config.MorningMode {
+    /**
+     * Cached per day once the season check succeeds (one network call a day). The lock is only
+     * held to read or write the cache, never during the network call (a slow ESPN mustn't hold
+     * up everyone else asking).
+     */
+    fun mode(now: ZonedDateTime): Config.MorningMode {
         val d = now.toLocalDate()
-        cachedMode?.let { if (cachedDay == d) return it }
+        synchronized(lock) { cached?.let { if (it.first == d) return it.second } }
         val (m, sure) = computeMode(now)
-        if (sure) { cachedDay = d; cachedMode = m }   // a guess (no connection) isn't cached
+        if (sure) synchronized(lock) { cached = d to m }   // a guess (no connection) isn't cached
         return m
     }
 

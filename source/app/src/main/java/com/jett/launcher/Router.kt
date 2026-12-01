@@ -93,7 +93,7 @@ object Router {
         if (Prime.isPrime(game) && game.nationalNetworks.none { appForNetwork(it, null) == "yttv" }) {
             val app = ctx.applicationContext
             Thread {
-                val link = Prime.gtiFor(app, game)?.let { Prime.link(it) }
+                val link = try { Prime.gtiFor(app, game)?.let { Prime.link(it) } } catch (t: Throwable) { null }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     if (link == null || !Prime.open(app, link)) openApp(app, "prime")
                 }
@@ -167,7 +167,7 @@ object Router {
         val app = ctx.applicationContext
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         Thread {
-            val airing = Espn.airingId(game.id)
+            val airing = try { Espn.airingId(game.id) } catch (t: Throwable) { null }
             main.post {
                 val espnPkg = appByKey("espn")?.let { installedPackage(app, it) }
                 if (espnPkg != null && Espn.openFirst(app, espnPkg, Espn.links(game.id, airing))) return@post

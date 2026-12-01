@@ -49,16 +49,40 @@ object Sports {
             if (league.extraQuery.isNotEmpty()) add(league.extraQuery)
             if (date != null) add("dates=$date")
         }.joinToString("&")
-        val json = JSONObject(httpGet(BASE + league.path + "/scoreboard" + if (q.isEmpty()) "" else "?$q"))
+        val json = try { JSONObject(httpGet(BASE + league.path + "/scoreboard" + if (q.isEmpty()) "" else "?$q")) }
+            catch (e: Exception) { Health.error("espn", e); throw e }
+        val bar = AppSettings.bar()
+        val p = parseAll(league, json, AppSettings.teams(league.key),   // favourite teams, set in the phone app
+            bar.optInt("cfbTopN", Config.CFB_MAX_RANK), bar.optBoolean("bigTen", true))
+        // Healthy only if it was a real scoreboard (with its list of games, even an empty one) that
+        // could be read. Filters dropping every game is normal; every game failing to read isn't.
+        when {
+            json.optJSONArray("events") == null -> Health.error("espn", "${league.label}: no games list in ESPN's answer")
+            p.unreadable -> Health.error("espn", "${league.label}: ESPN's games couldn't be read (${p.events} of them)")
+            else -> Health.espnOk()
+        }
+        return p.games
+    }
 
+    /** One league's scoreboard JSON → games (no network, no Android: unit-tested). */
+    fun parse(league: Config.League, json: JSONObject, pinnedSet: Set<String>, topN: Int, bigTen: Boolean): List<Game> =
+        parseAll(league, json, pinnedSet, topN, bigTen).games
+
+    /** Games read, how many events there were, and how many of them couldn't be read at all. */
+    data class Parsed(val games: List<Game>, val events: Int, val failed: Int) {
+        /** There were games, and not one could be read: ESPN changed its format. */
+        val unreadable get() = events > 0 && failed == events
+    }
+
+    fun parseAll(league: Config.League, json: JSONObject, pinnedSet: Set<String>, topN: Int, bigTen: Boolean): Parsed {
         if (league.playoffsOnly) {
             val type = json.optJSONObject("season")?.optInt("type") ?: 0
-            if (type != 3) return emptyList()   // 3 = postseason on ESPN
+            if (type != 3) return Parsed(emptyList(), 0, 0)   // 3 = postseason on ESPN
         }
 
-        val pinnedSet = AppSettings.teams(league.key)   // favourite teams, set in the phone app
-        val events = json.optJSONArray("events") ?: return emptyList()
+        val events = json.optJSONArray("events") ?: return Parsed(emptyList(), 0, 0)
         val out = ArrayList<Game>()
+        var failed = 0
         for (i in 0 until events.length()) try {
             val ev = events.getJSONObject(i)
             val comp = ev.getJSONArray("competitions").getJSONObject(0)
@@ -69,7 +93,7 @@ object Sports {
                 val c = competitors.getJSONObject(j)
                 if (c.optString("homeAway") == "home") home = c else away = c
             }
-            if (home == null || away == null) continue
+            if (home == null || away == null) { failed++; continue }   // can't be read as a game
 
             fun abbr(c: JSONObject) = c.getJSONObject("team").optString("abbreviation")
             fun logo(c: JSONObject) = c.getJSONObject("team").optString("logo").ifEmpty { null }
@@ -78,8 +102,6 @@ object Sports {
             fun conf(c: JSONObject) = c.getJSONObject("team").optString("conferenceId")
 
             if (league.key == "cfb") {
-                val topN = AppSettings.bar().optInt("cfbTopN", Config.CFB_MAX_RANK)
-                val bigTen = AppSettings.bar().optBoolean("bigTen", true)
                 val keep = abbr(home) in pinnedSet || abbr(away) in pinnedSet ||
                     (rank(home) ?: 99) <= topN || (rank(away) ?: 99) <= topN ||
                     (bigTen && (conf(home) in Config.CFB_CONFERENCES || conf(away) in Config.CFB_CONFERENCES))
@@ -117,8 +139,9 @@ object Sports {
             )
         } catch (e: Exception) {
             // One malformed event (TBD/postponed) shouldn't drop the whole league.
+            failed++
         }
-        return out
+        return Parsed(out, events.length(), failed)
     }
 
     /** Games worth showing in the bar right now, best first. Empty = hide the bar. */

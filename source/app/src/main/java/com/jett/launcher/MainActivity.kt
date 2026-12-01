@@ -35,7 +35,13 @@ class MainActivity : Activity() {
     private val zone: ZoneId = Config.ZONE
     private val logoCache = ConcurrentHashMap<String, Bitmap>()
 
-    private lateinit var backdrop: Backdrop
+    /** The photo background (none in safe mode). */
+    private var backdrop: Backdrop? = null
+    /**
+     * Built as the plain safe-mode home screen (repeated crashes, see Health): clock and apps on a
+     * dark background. No photos, sports bar, weather or photo mode are even created.
+     */
+    private var safeUi = false
     private lateinit var caption: TextView
     private lateinit var content: View
     private lateinit var weatherText: TextView
@@ -104,18 +110,23 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         alive = true; current = this
         dp = resources.displayMetrics.density
+        safeUi = Health.safeMode
         setContentView(buildUi())
         registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON))
-        Rules.scheduleNflCheck(this)
-        Alerts.schedule(this, 1)
-        WindowAlarm.scheduleNext(this)
-        Updater.scheduleDaily(this)
-        try { WakeUp.schedule(this) } catch (e: Exception) { }
+        // Each on its own: a failure planning one of these must never crash-loop the home screen.
+        guard("update check") { Updater.scheduleDaily(this) }
+        guard("wake plan") { WakeUp.schedule(this) }
+        guard("power-on windows") { WindowAlarm.scheduleNext(this) }
+        if (Health.safeMode) return   // crash loop after an update: the essentials only (see Health)
+        guard("nfl check") { Rules.scheduleNflCheck(this) }
+        guard("alerts") { Alerts.schedule(this, 1) }
         // A real boot counts as a power-on. So does the TV waking into a freshly restarted app
         // (Android had closed it during standby), since that TV-on signal went out before we existed.
-        val freshProcess = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime() < 30_000L
-        val screenOn = getSystemService(android.os.PowerManager::class.java).isInteractive
-        if (android.os.SystemClock.elapsedRealtime() < 5 * 60_000L || (freshProcess && screenOn)) PowerOn.onWake(this)
+        guard("power-on rules") {
+            val freshProcess = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime() < 30_000L
+            val screenOn = getSystemService(android.os.PowerManager::class.java).isInteractive
+            if (android.os.SystemClock.elapsedRealtime() < 5 * 60_000L || (freshProcess && screenOn)) PowerOn.onWake(this)
+        }
     }
 
     override fun onResume() {
@@ -125,7 +136,7 @@ class MainActivity : Activity() {
         // Resumed by a background restore while the TV is off? Not you using the home screen.
         val screenOn = getSystemService(android.os.PowerManager::class.java).isInteractive
         if (screenOn) lastKeyAt = System.currentTimeMillis()
-        backdrop.tick()
+        backdrop?.tick()
         updateClock()
         io.execute { Updater.refreshChannelsIfStale(this); if (screenOn) Updater.confirmIfNeeded(this) }
         buildAppRow()
@@ -149,7 +160,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         alive = false; if (current === this) current = null
-        unregisterReceiver(screenReceiver); io.shutdownNow(); super.onDestroy()
+        unregisterReceiver(screenReceiver); io.shutdownNow(); backdrop?.release(); super.onDestroy()
     }
 
     // Home screen: Back does nothing. Pressing Home while already home jumps to the first app.
@@ -162,7 +173,7 @@ class MainActivity : Activity() {
     private val clockTick = object : Runnable {
         override fun run() {
             if (seenSettings != AppSettings.version) settingsChanged()
-            updateClock(); backdrop.tick(); main.postDelayed(this, 20_000)
+            updateClock(); backdrop?.tick(); main.postDelayed(this, 20_000)
         }
     }
     private val sportsTick = object : Runnable {
@@ -176,8 +187,8 @@ class MainActivity : Activity() {
 
     private fun buildUi(): View {
         val root = FrameLayout(this)
-        backdrop = Backdrop(this)
-        root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+        if (safeUi) root.setBackgroundColor(0xFF15181E.toInt())
+        else Backdrop(this).also { backdrop = it; root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
 
         // The page scrolls like Apple TV: the first screen is the clock, the bar and the first row
         // of apps; pressing Down from there scrolls up into the rest of the app grid.
@@ -213,8 +224,8 @@ class MainActivity : Activity() {
             typeface = captionFont()
         }
         caption.textSize = 22f
-        root.addView(caption, captionParams(ambientMode = false))
-        backdrop.onCaption = { text -> caption.text = text; nowCaption = text.toString() }
+        if (!safeUi) root.addView(caption, captionParams(ambientMode = false))
+        backdrop?.onCaption = { text -> caption.text = text; nowCaption = text.toString() }
         caption.visibility = if (AppSettings.backdrop().optBoolean("captions", true)) View.VISIBLE else View.INVISIBLE
 
         clock = TextView(this).apply {
@@ -241,7 +252,7 @@ class MainActivity : Activity() {
         }
         val clockRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
-            addView(clock); addView(weatherText)
+            addView(clock); if (!safeUi) addView(weatherText)
         }
         col.addView(clockRow); col.addView(greeting); col.addView(dateLine)
         col.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
@@ -254,7 +265,7 @@ class MainActivity : Activity() {
         sportsSection.addView(sportsLabel)
         sportsRow = row()
         sportsSection.addView(scroller(sportsRow))
-        col.addView(sportsSection)
+        if (!safeUi) col.addView(sportsSection)
 
         appRow = row()
         col.addView(appRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(8) })
@@ -342,7 +353,7 @@ class MainActivity : Activity() {
         val sleepLeft = Sleep.minutesLeft(this)
         refreshMoon()
         // Weather: refresh in the background (cached 20 min); rain/snow heads-up on the date line.
-        val showWeather = AppSettings.home().optBoolean("weather", true)
+        val showWeather = AppSettings.home().optBoolean("weather", true) && !safeUi && !Health.safeMode
         if (showWeather && System.currentTimeMillis() - weatherAsked > 5 * 60_000L) {
             weatherAsked = System.currentTimeMillis()
             io.execute { val w = Weather.get(this); main.post { weather = w; updateClock() } }
@@ -464,6 +475,8 @@ class MainActivity : Activity() {
 
     private fun refreshSports() {
         val gen = ++sportsGen
+        // Safe mode (repeated crashes): a plain home screen, just the clock and the apps.
+        if (safeUi || Health.safeMode) { sportsSection.visibility = View.GONE; barJson = null; barGames = emptyMap(); barFight = null; return }
         io.execute {
             val games = try { Sports.barGames() } catch (e: Exception) { emptyList() }
             // Sunday early games (London etc.) lead the bar and take one pregame card's spot.
@@ -711,6 +724,7 @@ class MainActivity : Activity() {
 
     /** Restart the 2-minute countdown to full-screen photos. */
     private fun resetIdle() {
+        if (safeUi) return   // no photo mode in safe mode
         main.removeCallbacks(idleTimeout)
         main.postDelayed(idleTimeout, AppSettings.backdrop().optInt("idleSec", Config.IDLE_TO_PHOTOS_SECONDS.toInt()).coerceAtLeast(15) * 1000L)
     }
@@ -720,6 +734,7 @@ class MainActivity : Activity() {
     private val releaseKeepOn = Runnable { window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
 
     private fun setAmbient(on: Boolean) {
+        if (safeUi && on) return
         ambient = on
         main.removeCallbacks(releaseKeepOn)
         if (on) {
@@ -727,7 +742,7 @@ class MainActivity : Activity() {
             main.postDelayed(releaseKeepOn, 4 * 3600_000L)
         } else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         content.animate().alpha(if (on) 0f else 1f).setDuration(600).start()
-        backdrop.setAmbient(on)
+        backdrop?.setAmbient(on)
         placeCaption(on)
         if (!on) refreshSports()
     }
@@ -739,7 +754,7 @@ class MainActivity : Activity() {
         seenSettings = AppSettings.version
         lastAppsSignature = ""; buildAppRow()
         caption.visibility = if (AppSettings.backdrop().optBoolean("captions", true)) View.VISIBLE else View.INVISIBLE
-        backdrop.applySettings()
+        backdrop?.applySettings()
         weatherAsked = 0L; updateClock()
         if (!ambient) refreshSports()
         resetIdle()
@@ -749,11 +764,14 @@ class MainActivity : Activity() {
     fun remoteAmbient(on: Boolean) { if (on != ambient) setAmbient(on); if (!on) resetIdle() }
 
     /** "Show this photo now" from the phone. */
-    fun remoteShowPhoto(id: String) = backdrop.showNow(id)
+    fun remoteShowPhoto(id: String) { backdrop?.showNow(id) }
+
+    /** Safe mode ended: a plain safe-mode screen is rebuilt as the full home screen. */
+    fun leftSafeMode() { if (safeUi) recreate() else settingsChanged() }
 
     /** What's on screen now (for the phone app's header). */
     @Volatile private var nowCaption = ""
-    fun nowShowing(): Pair<String, String>? = backdrop.currentId?.let { it to nowCaption }   // safe off the main thread
+    fun nowShowing(): Pair<String, String>? = backdrop?.currentId?.let { it to nowCaption }   // safe off the main thread
     fun isAmbient() = ambient
 
     private fun topRow(): LinearLayout =

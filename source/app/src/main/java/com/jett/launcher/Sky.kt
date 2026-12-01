@@ -235,9 +235,13 @@ class Backdrop(context: Context) : android.widget.FrameLayout(context) {
     private var decoding = false
     private var pendingSwap = false   // time of day changed mid-decode: show the new set next
 
+    /** The home screen is gone: stop the decoding thread (each home screen has its own). */
+    fun release() { decoder.shutdownNow() }
+
     /** Decodes the next photo off the main thread (no stutter), then cross-fades to it. */
     fun next(fast: Boolean = false) {
         val p = phase ?: return
+        if (decoder.isShutdown) return
         if (decoding) { pendingSwap = true; return }
         if (queue.isEmpty()) {
             queue.addAll(photos(p).shuffled())

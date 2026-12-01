@@ -167,6 +167,147 @@ class ControlCoreTest {
         assertEquals(0, ControlCore.days("x").size)
     }
 
+    @Test fun longSkipStillFindsTheNextMorning() {
+        // Two weeks off (holiday): every weekday skipped from Friday for 14 days.
+        val ov = JSONObject()
+        for (i in 1..14) ov.put(thu.plusDays(i.toLong()).toString(), JSONObject().put("on", false))
+        val e = ControlCore.nextEvents(wake(ov), ZonedDateTime.of(thu.atTime(23, 0), ny), ny)
+        assertEquals(thu.plusDays(15), e[ControlCore.Step.ON]!!.date)   // Friday two weeks on
+        assertEquals(ZonedDateTime.of(thu.plusDays(15).atTime(11, 0), ny), e[ControlCore.Step.OFF]!!.at)
+        // A one-off morning months ahead, with every weekday off, is still found.
+        val week = JSONObject().apply { for (d in 1..7) put(d.toString(), JSONObject().put("on", false)) }
+        val far = thu.plusDays(200)
+        val w = JSONObject().put("enabled", true).put("week", week).put("overrides", JSONObject().put(far.toString(), day(true)))
+        assertEquals(far, ControlCore.nextEvents(w, ZonedDateTime.of(thu.atTime(9, 0), ny), ny)[ControlCore.Step.ON]!!.date)
+        assertTrue(ControlCore.nextEvents(w.put("enabled", false), ZonedDateTime.of(thu.atTime(9, 0), ny), ny).isEmpty())
+    }
+
+    @Test fun daysRangesAreClamped() {
+        val t = System.nanoTime()
+        assertEquals(0, ControlCore.days("1-2000000000").size)   // refused, not expanded
+        assertTrue(System.nanoTime() - t < 1_000_000_000L)
+        assertEquals(0, ControlCore.days("0-3").size)
+        assertEquals(4, ControlCore.days("3-5, 7").size)
+        assertEquals(0, ControlCore.days("5-2").size)
+        assertEquals(7, ControlCore.days("1-7").size)
+    }
+
+    @Test fun settingsValidation() {
+        assertNull(ControlCore.settingsError(AppSettings.defaults()))
+        // What the phone app actually sends
+        val plan = JSONObject().put("on", true).put("time", "08:00").put("content", "youtube:rotate").put("volume", 15)
+            .put("switchAt", "").put("switchTo", "").put("switchVolume", -1).put("off", "")
+        assertNull(ControlCore.settingsError(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("1", plan))
+            .put("overrides", JSONObject().put("2026-12-01", JSONObject().put("on", false)).put("2026-12-02", JSONObject.NULL)))))
+        assertNull(ControlCore.settingsError(JSONObject().put("backdrop", JSONObject().put("shade", 40).put("idleSec", 120))))
+        assertNull(ControlCore.settingsError(JSONObject().put("night", JSONObject().put("days", "1-5,7").put("time", "00:30"))))
+        assertNull(ControlCore.settingsError(JSONObject().put("home", JSONObject().put("sleepFrom", JSONObject.NULL))))   // back to default
+        fun bad(p: JSONObject) = assertNotNull(p.toString(), ControlCore.settingsError(p))
+        bad(JSONObject().put("wake", "off"))
+        assertNull(ControlCore.settingsError(JSONObject().put("night", JSONObject.NULL)))   // a whole section back to default
+        bad(JSONObject().put("night", JSONObject().put("days", "7-1")))                    // backwards range
+        bad(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("2", JSONObject().put("on", true)))))   // on, but no time
+        bad(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("2", JSONObject().put("on", true).put("time", "")))))
+        assertNull(ControlCore.settingsError(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("2", JSONObject().put("on", false))))))
+        bad(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("1", JSONObject(plan.toString()).put("volume", 101)))))
+        bad(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("1", JSONObject(plan.toString()).put("time", "25:00")))))
+        bad(JSONObject().put("wake", JSONObject().put("week", JSONObject().put("8", plan))))
+        bad(JSONObject().put("wake", JSONObject().put("overrides", JSONObject().put("tomorrow", plan))))
+        bad(JSONObject().put("wake", JSONObject().put("overrides", JSONObject().put("2026-02-30", plan))))
+        bad(JSONObject().put("wake", JSONObject().put("enabled", "yes")))
+        bad(JSONObject().put("night", JSONObject().put("days", "1-2000000000")))
+        bad(JSONObject().put("night", JSONObject().put("time", "")))
+        bad(JSONObject().put("backdrop", JSONObject().put("shade", "40")))
+        bad(JSONObject().put("backdrop", JSONObject().put("rotateMin", 0)))
+        bad(JSONObject().put("home", JSONObject().put("sleepFrom", 24)))
+        bad(JSONObject().put("alerts", JSONObject().put("footballMargin", 7.5)))
+        bad(JSONObject().put("bar", JSONObject().put("windows", JSONArray().put(JSONObject().put("start", "8am").put("end", "09:00")))))
+        bad(JSONObject().put("bar", JSONObject().put("idleChannels", JSONArray().put(5))))
+    }
+
+    @Test fun perSettingStaleness() {
+        val now = 1_000_000_000_000L
+        val changed = HashMap<String, Long>()
+        // At home, at `now`: Friday's morning and the bar's minutes changed.
+        ControlCore.recordChanges(changed, ControlCore.settingPaths(JSONObject()
+            .put("wake", JSONObject().put("week", JSONObject().put("5", day(true))))
+            .put("bar", JSONObject().put("minutesBefore", 30))), now, now)
+        assertEquals(setOf("wake.week.5", "bar.minutesBefore"), changed.keys)
+        // From away, sent 10 minutes earlier: Tuesday's and Friday's mornings, and the bar's minutes and leagues.
+        val patch = JSONObject()
+            .put("wake", JSONObject().put("week", JSONObject().put("2", day(true)).put("5", day(false))))
+            .put("bar", JSONObject().put("minutesBefore", 10).put("cfbTopN", 10))
+        val (apply, stale) = ControlCore.splitStale(patch, changed, now - 10 * 60_000L)
+        assertEquals(setOf("wake.week.5", "bar.minutesBefore"), stale.toSet())
+        assertTrue(apply.getJSONObject("wake").getJSONObject("week").has("2"))
+        assertFalse(apply.getJSONObject("wake").getJSONObject("week").has("5"))
+        assertEquals(10, apply.getJSONObject("bar").getInt("cfbTopN")); assertFalse(apply.getJSONObject("bar").has("minutesBefore"))
+        // Sent after the change at home: all of it applies.
+        assertTrue(ControlCore.splitStale(patch, changed, now + 1).second.isEmpty())
+        // A whole section reset at home blocks older changes to anything in it, and the other way round.
+        val reset = HashMap<String, Long>().apply { put("bar", now) }
+        assertEquals(listOf("bar.cfbTopN"), ControlCore.splitStale(JSONObject().put("bar", JSONObject().put("cfbTopN", 5)), reset, now - 1).second)
+        assertEquals(listOf("bar"), ControlCore.splitStale(JSONObject().put("bar", JSONObject.NULL), changed, now - 1).second)
+        // Nothing left: an empty change.
+        assertEquals(0, ControlCore.splitStale(JSONObject().put("bar", JSONObject().put("minutesBefore", 5)), changed, now - 1).first.length())
+    }
+
+    @Test fun clockSkewCantBlockOrJumpAhead() {
+        val now = 1_000_000_000_000L
+        val changed = HashMap<String, Long>()
+        // A relayed change whose phone clock runs an hour fast is recorded at the box's now, not in the future...
+        ControlCore.recordChanges(changed, listOf("bar.cfbTopN"), now + 3600_000L, now)
+        assertEquals(now, changed["bar.cfbTopN"])
+        // ...so a change made at home a minute later still counts as newer.
+        ControlCore.recordChanges(changed, listOf("bar.cfbTopN"), now + 60_000L, now + 60_000L)
+        assertEquals(now + 60_000L, changed["bar.cfbTopN"])
+        // A change from away ordered by the relay's own clock (5 min ago) loses to that home change,
+        // even though the phone claims it was sent in the future.
+        val at = Logic.relayTime(now - 5 * 60_000L, now + 3600_000L, now + 2 * 60_000L)
+        assertEquals(listOf("bar.cfbTopN"), ControlCore.splitStale(JSONObject().put("bar", JSONObject().put("cfbTopN", 5)), changed, at).second)
+        // Entries older than 13 hours are forgotten.
+        ControlCore.recordChanges(changed, listOf("home.weather"), now + 14 * 3600_000L, now + 14 * 3600_000L)
+        assertEquals(setOf("home.weather"), changed.keys)
+    }
+
+    @Test fun nextEventsAcrossDaylightSaving() {
+        // Every day on at 08:00, from Saturday Mar 7, 2026 (clocks go forward early Sunday Mar 8).
+        val all = JSONObject().put("enabled", true).put("week", JSONObject().apply { for (d in 1..7) put(d.toString(), day(true)) })
+        val sat = ZonedDateTime.of(LocalDate.of(2026, 3, 7).atTime(9, 0), ny)
+        val on = ControlCore.nextEvents(all, sat, ny)[ControlCore.Step.ON]!!.at
+        assertEquals(ZonedDateTime.of(LocalDate.of(2026, 3, 8).atTime(8, 0), ny), on)
+        assertEquals(-4 * 3600, on.offset.totalSeconds)                                 // EDT
+        assertEquals(23 * 3600L, java.time.Duration.between(sat.withHour(8), on).seconds)   // a 23-hour day
+        // Nov 1, 2026: clocks go back; 08:00 is still 08:00 (EST).
+        val oct31 = ZonedDateTime.of(LocalDate.of(2026, 10, 31).atTime(9, 0), ny)
+        val on2 = ControlCore.nextEvents(all, oct31, ny)[ControlCore.Step.ON]!!.at
+        assertEquals(LocalTime.of(8, 0), on2.toLocalTime()); assertEquals(-5 * 3600, on2.offset.totalSeconds)
+    }
+
+    @Test fun bedtimeAcrossDaylightSaving() {
+        // 02:30 doesn't exist on Mar 8, 2026: it becomes 03:30 (EDT), once.
+        val n = JSONObject().put("on", true).put("time", "02:30").put("days", "1-7")
+        val at = ControlCore.nextNightly(n, ZonedDateTime.of(LocalDate.of(2026, 3, 7).atTime(22, 0), ny), ny)!!
+        assertEquals(ZonedDateTime.of(LocalDate.of(2026, 3, 8).atTime(3, 30), ny), at)
+        // 01:30 happens twice on Nov 1, 2026: it fires the first time only.
+        val b = JSONObject().put("on", true).put("time", "01:30").put("days", "1-7")
+        val first = ControlCore.nextNightly(b, ZonedDateTime.of(LocalDate.of(2026, 10, 31).atTime(22, 0), ny), ny)!!
+        assertEquals(-4 * 3600, first.offset.totalSeconds)
+        // 01:15 EST (after the clocks went back, i.e. after the first 01:30): next is the night after.
+        val afterFallBack = ZonedDateTime.ofStrict(LocalDate.of(2026, 11, 1).atTime(1, 15), java.time.ZoneOffset.ofHours(-5), ny)
+        assertEquals(LocalDate.of(2026, 11, 2), ControlCore.nextNightly(b, afterFallBack, ny, 60)!!.toLocalDate())
+    }
+
+    @Test fun serverGates() {
+        assertTrue(ControlCore.pairingAllowed("application/json")); assertTrue(ControlCore.pairingAllowed("Application/JSON; charset=utf-8"))
+        assertFalse(ControlCore.pairingAllowed("text/plain")); assertFalse(ControlCore.pairingAllowed(null))
+        assertFalse(ControlCore.pairingAllowed("application/x-www-form-urlencoded"))
+        assertEquals("t", ControlCore.token("/api/photo", null, "t"))
+        assertEquals("t", ControlCore.token("/api/now.jpg", null, "t"))
+        assertNull(ControlCore.token("/api/settings", null, "t"))     // ?k= is for images only
+        assertEquals("h", ControlCore.token("/api/settings", "h", "t"))
+    }
+
     @Test fun httpRequestParsing() {
         val body = """{"do":"volume","level":12}"""
         val raw = "POST /api/action?x=a%20b&y=1 HTTP/1.1\r\nHost: box\r\nX-Jett-Token: abc\r\nContent-Length: ${body.length}\r\n\r\n$body"

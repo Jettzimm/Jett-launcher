@@ -9,7 +9,6 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -53,19 +52,24 @@ object Rules {
     /**
      * Today's NFL games (Eastern date), or null if ESPN couldn't be reached. Before 3am this
      * also includes last night's games that are still being played (overtime past midnight).
+     * Last night's games are skipped if there's no time left before [deadline] (epoch ms).
      */
-    fun nflGamesToday(now: ZonedDateTime): List<Game>? {
+    fun nflGamesToday(now: ZonedDateTime, deadline: Long = Long.MAX_VALUE): List<Game>? {
         val nfl = Config.LEAGUES.first { it.key == "nfl" }
         fun day(d: java.time.LocalDate) = Sports.fetchLeague(nfl, DATE.format(d))
             .filter { it.start.atZone(ZONE).toLocalDate() == d && counts(it) }
         return try {
             val today = day(now.toLocalDate())
-            if (now.hour < 3) day(now.toLocalDate().minusDays(1)).filter { it.state == "in" } + today else today
+            if (now.hour < 3 && System.currentTimeMillis() + FETCH_MS < deadline)
+                day(now.toLocalDate().minusDays(1)).filter { it.state == "in" } + today else today
         } catch (e: Exception) { lastFetchFailed = true; null }
     }
 
-    private fun isNight(g: Game) = g.start.atZone(ZONE).hour >= Config.NIGHT_GAME_HOUR ||
-        g.start.atZone(ZONE).toLocalDate().isBefore(ZonedDateTime.now(ZONE).toLocalDate())   // last night's, past midnight
+    /** About the longest one ESPN or Prime lookup takes (connect + read timeouts). */
+    const val FETCH_MS = 16_000L
+
+    private fun isNight(g: Game, now: ZonedDateTime) = g.start.atZone(ZONE).hour >= Config.NIGHT_GAME_HOUR ||
+        g.start.atZone(ZONE).toLocalDate().isBefore(now.toLocalDate())   // last night's, past midnight
     private fun isSundayAfternoon(g: Game) =
         g.start.atZone(ZONE).dayOfWeek == Config.NFL_SUNDAY && g.start.atZone(ZONE).hour in 12..17
 
@@ -76,13 +80,14 @@ object Rules {
     private val LIVE_PICK = compareBy<Game> { it.start }.thenByDescending { it.pinned }
 
     /** Games today that can trigger a switch: playoffs, Sunday afternoon (RedZone), night games. */
-    fun watched(today: List<Game>) = today.filter { it.seasonType == 3 || isNight(it) || isSundayAfternoon(it) }
+    fun watched(today: List<Game>, now: ZonedDateTime) = today.filter { it.seasonType == 3 || isNight(it, now) || isSundayAfternoon(it) }
 
     /** The channel to switch to: a YouTube TV network if any, else the first listed (Prime etc.). */
     /** Prime-only game (e.g. Thursday night): a direct link to it, when Prime's search finds it. */
     @Volatile var appContext: Context? = null
-    private fun primeLink(g: Game): String? {
+    private fun primeLink(g: Game, deadline: Long): String? {
         val ctx = appContext ?: return null
+        if (System.currentTimeMillis() + FETCH_MS > deadline) return null   // no time left: Prime just opens
         if (!Prime.isPrime(g) || channelOf(g, "") .let { Router.appForNetwork(it, null) } == "yttv") return null
         return Prime.gtiFor(ctx, g)?.let { Prime.link(it) }
     }
@@ -96,9 +101,10 @@ object Rules {
      * What the NFL rules want on right now, or null.
      * Playoffs: each game on its own channel. Sundays: RedZone, then the night game.
      * Thursday / Monday / any other night game: its channel from just before kickoff.
+     * [deadline] (epoch ms): a Prime link lookup that wouldn't finish by then is skipped.
      */
-    fun nflTarget(now: ZonedDateTime, gamesToday: List<Game>? = null): AutoTarget? {
-        val today = gamesToday ?: nflGamesToday(now) ?: return null
+    fun nflTarget(now: ZonedDateTime, gamesToday: List<Game>? = null, deadline: Long = Long.MAX_VALUE): AutoTarget? {
+        val today = gamesToday ?: nflGamesToday(now, deadline) ?: return null
         val nowI = now.toInstant()
         fun startsWithin(g: Game, minutes: Long) = g.state == "in" || (g.state == "pre" && g.start.isBefore(nowI.plusSeconds(minutes * 60)))
 
@@ -111,7 +117,7 @@ object Rules {
                 ?: playoff.filter { startsWithin(it, Config.PLAYOFF_SWITCH_MINUTES_BEFORE) }.minWithOrNull(PICK))
                 ?: return null
             val ch = channelOf(g, "CBS")
-            return AutoTarget("playoff_${g.id}", "${g.awayAbbr} @ ${g.homeAbbr} on $ch", ch, primeLink(g))
+            return AutoTarget("playoff_${g.id}", "${g.awayAbbr} @ ${g.homeAbbr} on $ch", ch, primeLink(g, deadline))
         }
         // Sunday afternoon: RedZone while any afternoon game is still on (but not while a London
         // morning game is still being played — that one finishes first).
@@ -126,17 +132,17 @@ object Rules {
         // Night game. Sundays switch as soon as RedZone ends (the pregame show); other nights just
         // before kickoff. Monday doubleheader: a live game stays the target (game 1 is never
         // interrupted); once it ends, the next one is offered.
-        val night = today.filter { isNight(it) && it.state != "post" }
+        val night = today.filter { isNight(it, now) && it.state != "post" }
         // A late-afternoon game still going (Saturday 5pm, Thanksgiving/Christmas OT): don't pull
         // you off it before it ends; the night game is offered as soon as it does.
-        if (today.any { !isNight(it) && it.state == "in" }) return null
+        if (today.any { !isNight(it, now) && it.state == "in" }) return null
         if (!AppSettings.autoOn("nightGames")) return null
         val g = (night.filter { it.state == "in" }.minWithOrNull(LIVE_PICK)
             ?: (if (now.dayOfWeek == Config.NFL_SUNDAY && now.hour >= Config.REDZONE_START_HOUR) night
                 else night.filter { startsWithin(it, Config.NIGHT_SWITCH_MINUTES_BEFORE) }).minWithOrNull(PICK))
             ?: return null
         val ch = channelOf(g, g.localNetworks.firstOrNull() ?: "NBC")
-        return AutoTarget("night_${g.id}", "${g.awayAbbr} @ ${g.homeAbbr} on $ch", ch, primeLink(g))
+        return AutoTarget("night_${g.id}", "${g.awayAbbr} @ ${g.homeAbbr} on $ch", ch, primeLink(g, deadline))
     }
 
     // ------------------------------------------------------------- alarms
@@ -160,22 +166,20 @@ object Rules {
         )
         val t = at.toInstant().toEpochMilli()
         ctx.getSharedPreferences("alarms", Context.MODE_PRIVATE).edit().putLong("nfl", t).apply()
-        if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
-        } else {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
-        }
+        if (Health.safeMode) { am.cancel(pi); return }
+        Alarms.exact(ctx, t, pi)
     }
 
     // Remembers what we've already offered so we never offer the same thing twice. GameDay and
-    // RedZone are once per day; a specific game (night_/playoff_<id>) is once ever, so a game
-    // that runs past midnight isn't offered again.
-    private fun sessionKey(target: AutoTarget, sessionKey: String) =
-        if (target.id.startsWith("night_") || target.id.startsWith("playoff_")) "once" else sessionKey
+    // RedZone are once per day; a specific game (night_/playoff_<id>) is once ever ("once@<date>",
+    // the date only so it can be forgotten a month later), so a game that runs past midnight
+    // isn't offered again.
+    private fun once(target: AutoTarget) = target.id.startsWith("night_") || target.id.startsWith("playoff_")
+    private fun sessionKey(target: AutoTarget, sessionKey: String) = if (once(target)) "once@$sessionKey" else sessionKey
 
     fun alreadyDone(ctx: Context, target: AutoTarget, sessionKey: String): Boolean {
-        val prefs = ctx.getSharedPreferences("rules", Context.MODE_PRIVATE)
-        return prefs.getString("done_${target.id}", null) == sessionKey(target, sessionKey)
+        val v = ctx.getSharedPreferences("rules", Context.MODE_PRIVATE).getString("done_${target.id}", null) ?: return false
+        return if (once(target)) v.startsWith("once") else v == sessionKey
     }
 
     fun unmark(ctx: Context, id: String) {
@@ -183,21 +187,38 @@ object Rules {
     }
 
     fun markDone(ctx: Context, target: AutoTarget, sessionKey: String) {
-        ctx.getSharedPreferences("rules", Context.MODE_PRIVATE).edit()
-            .putString("done_${target.id}", sessionKey(target, sessionKey)).apply()
+        val prefs = ctx.getSharedPreferences("rules", Context.MODE_PRIVATE)
+        val e = prefs.edit().putString("done_${target.id}", sessionKey(target, sessionKey))
+        // Forget anything offered more than 30 days ago (one entry per game would grow forever).
+        val today = LocalDate.now(ZONE)
+        for ((k, v) in prefs.all) {
+            if (!k.startsWith("done_") || k == "done_${target.id}" || v !is String) continue
+            if (v == "once") { e.putString(k, "once@$today"); continue }   // from older versions: dated now
+            val d = try { LocalDate.parse(v.substringAfter('@')) } catch (x: Exception) { null }
+            if (d == null || d.isBefore(today.minusDays(30))) e.remove(k)
+        }
+        e.apply()
     }
 
     fun today() = LocalDate.now(ZONE).toString()
 
     fun showCountdown(ctx: Context, target: AutoTarget) {
-        ctx.startActivity(
-            Intent(ctx, CountdownActivity::class.java)
-                .putExtra("title", target.title)
-                .putExtra("channel", target.channel)
-                .putExtra("id", target.id)
-                .putExtra("link", target.link)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
+        // In safe mode (repeated crashes) the auto-switch stays off.
+        if (Health.safeMode) return
+        try {
+            ctx.startActivity(
+                Intent(ctx, CountdownActivity::class.java)
+                    .putExtra("title", target.title)
+                    .putExtra("channel", target.channel)
+                    .putExtra("id", target.id)
+                    .putExtra("link", target.link)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            // Android refused to open it from the background (overlay permission lost?): say so in health.
+            android.util.Log.w("JettRules", "Countdown refused", e)
+            Health.error("autoswitch", "couldn't show the switch to ${target.title}: ${e.message}")
+        }
     }
 }
 
@@ -211,32 +232,37 @@ open class RuleReceiver : BroadcastReceiver() {
         // private RuleAlarmReceiver, so no other app can trigger checks.
         val ok = if (this is RuleAlarmReceiver) intent.action == Rules.ACTION_NFL_CHECK
                  else intent.action == Intent.ACTION_BOOT_COMPLETED
-        if (!ok) return
+        if (!ok || Health.safeMode) return
         val pending = goAsync()
+        // One deadline for everything below (ESPN, the feed, Prime): Android allows a background
+        // broadcast about a minute. What doesn't fit is skipped and tried on the next check.
+        val deadline = System.currentTimeMillis() + 40_000
         Thread {
             val now = ZonedDateTime.now(Config.ZONE)
+            val day = now.toLocalDate().toString()
             try {
                 HomeRestore.run(ctx)   // self-heal if Android had killed the launcher
-                val today = Rules.nflGamesToday(now)
+                val today = Rules.nflGamesToday(now, deadline)
                 if (today == null) {   // offline: try again soon
                     Rules.schedule(ctx, now.plusMinutes(10)); return@Thread
                 }
-                val target = Rules.nflTarget(now, today)
+                val target = Rules.nflTarget(now, today, deadline)
                 val awake = ctx.getSystemService(PowerManager::class.java).isInteractive
-                if (target != null && awake && !Rules.alreadyDone(ctx, target, Rules.today())) {
-                    try { Updater.refreshIfOlder(ctx, 20 * 60_000L) } catch (e: Exception) { }
-                    Rules.markDone(ctx, target, Rules.today())
+                if (target != null && awake && !Rules.alreadyDone(ctx, target, day)) {
+                    if (System.currentTimeMillis() + Rules.FETCH_MS < deadline)
+                        try { Updater.refreshIfOlder(ctx, 20 * 60_000L) } catch (e: Exception) { }
+                    Rules.markDone(ctx, target, day)
                     Handler(Looper.getMainLooper()).post { Rules.showCountdown(ctx, target) }
                 }
-                val left = Rules.watched(today).filter { it.state != "post" }
+                val left = Rules.watched(today, now).filter { it.state != "post" }
                 if (left.isEmpty()) { Rules.scheduleDailyCheck(ctx, now); return@Thread }
                 // Poll every 5 min while something's live; otherwise wake ~40 min before the next kickoff.
                 val soon = now.plusMinutes(5)
                 val nextKick = left.filter { it.state == "pre" }.minOfOrNull { it.start }?.atZone(Config.ZONE)?.minusMinutes(40)
                 val live = left.any { it.state == "in" } || (now.dayOfWeek == Config.NFL_SUNDAY && now.hour >= Config.REDZONE_START_HOUR)
                 Rules.schedule(ctx, if (live || nextKick == null || nextKick.isBefore(soon)) soon else nextKick)
-            } catch (e: Exception) {
-                Rules.schedule(ctx, now.plusMinutes(10))
+            } catch (t: Throwable) {
+                guard("nfl check") { Rules.schedule(ctx, now.plusMinutes(10)) }
             } finally { pending.finish() }
         }.start()
     }
@@ -352,15 +378,14 @@ object WindowAlarm {
         }.minOrNull() ?: return
         val pi = android.app.PendingIntent.getBroadcast(ctx, 11, Intent(ctx, WindowAlarmReceiver::class.java),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
-        ctx.getSystemService(android.app.AlarmManager::class.java)
-            .setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, next.toInstant().toEpochMilli(), pi)
+        Alarms.exact(ctx, next.toInstant().toEpochMilli(), pi)
     }
 }
 
 class WindowAlarmReceiver : BroadcastReceiver() {
     // Receiving this starts the app process (JettApp registers the TV-on listener); then re-arm.
     override fun onReceive(ctx: Context, intent: Intent) {
-        WindowAlarm.scheduleNext(ctx)
-        HomeRestore.run(ctx)   // make sure the TV-on listener is truly live for this window
+        guard("power-on windows") { WindowAlarm.scheduleNext(ctx) }
+        guard("home restore") { HomeRestore.run(ctx) }   // make sure the TV-on listener is truly live for this window
     }
 }

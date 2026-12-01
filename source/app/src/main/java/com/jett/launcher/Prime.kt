@@ -23,7 +23,7 @@ object Prime {
     fun gtiFor(ctx: Context, g: Game): String? {
         if (g.awayName.isEmpty() || g.homeName.isEmpty()) return null
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        prefs.getString("gti_${g.id}", null)?.let { return it }
+        prefs.getString("gti_${g.id}", null)?.let { return it.substringBefore('@') }
         val title = "${g.awayName} vs. ${g.homeName}"
         return try {
             val conn = URL("https://www.primevideo.com/search/?phrase=" + URLEncoder.encode(title, "UTF-8"))
@@ -35,9 +35,17 @@ object Prime {
             val at = html.indexOf("aria-label=\"$title\"")
             if (at < 0) return null
             val gti = GTI.find(html.substring(at, minOf(html.length, at + 4000)))?.value ?: return null
-            prefs.edit().putString("gti_${g.id}", gti).apply()
+            // Saved with the date it was found, so games from more than a month ago are forgotten.
+            val e = prefs.edit().putString("gti_${g.id}", "$gti@${System.currentTimeMillis()}")
+            val now = System.currentTimeMillis()
+            for ((k, v) in prefs.all) if (k.startsWith("gti_") && v is String) {
+                val at = v.substringAfter('@', "").toLongOrNull()
+                if (at == null) e.putString(k, "${v.substringBefore('@')}@$now")   // from older versions: dated now
+                else if (Logic.expired(at, now)) e.remove(k)
+            }
+            e.apply()
             gti
-        } catch (e: Exception) { Log.w(TAG, "Lookup failed for $title", e); null }
+        } catch (e: Throwable) { Log.w(TAG, "Lookup failed for $title", e); null }   // incl. out of memory on a huge page
     }
 
     fun link(gti: String) = "https://app.primevideo.com/detail?gti=$gti"

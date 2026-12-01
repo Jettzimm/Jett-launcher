@@ -1,6 +1,5 @@
 package com.jett.launcher
 
-import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -67,8 +66,14 @@ object Relay {
         thread?.interrupt()   // if it's waiting between retries, reconnect on the new topic now
     }
 
+    /** Just the context, so the anywhere link can be shown even while the relay itself is paused (safe mode). */
+    fun init(ctx: Context) { if (!::app.isInitialized) app = ctx.applicationContext }
+
+    /** True once [start] has run (not in safe mode). */
+    val running get() = thread != null
+
     fun start(ctx: Context) {
-        app = ctx.applicationContext
+        init(ctx)
         creds()
         thread = Thread({ loop() }, "relay").apply { isDaemon = true; start() }
         armCatchUp(app)
@@ -80,7 +85,8 @@ object Relay {
         var backoff = 10_000L
         while (true) {
             val gen = generation
-            try { stream(gen); backoff = 10_000L } catch (e: Exception) { Log.i(TAG, "relay link dropped: ${e.message}") }
+            // Throwable: whatever goes wrong (even out of memory), the link just reconnects later.
+            try { stream(gen); backoff = 10_000L } catch (t: Throwable) { Log.i(TAG, "relay link dropped: ${t.message}") }
             connected = false
             if (gen != generation) continue   // reset: reconnect at once on the new topic
             try { Thread.sleep(backoff) } catch (e: InterruptedException) { }
@@ -88,8 +94,8 @@ object Relay {
         }
     }
 
-    private fun open(path: String, readTimeout: Int) = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 15_000; this.readTimeout = readTimeout
+    private fun open(path: String, readTimeout: Int, connectTimeout: Int = 15_000) = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
+        this.connectTimeout = connectTimeout; this.readTimeout = readTimeout
         setRequestProperty("User-Agent", "JettHome/1")
     }
 
@@ -108,26 +114,32 @@ object Relay {
         } finally { c.disconnect(); current = null }
     }
 
-    /** Fetches anything missed (from the 15-minute alarm). Waits for those requests to run. */
-    fun catchUp() {
+    /**
+     * Fetches anything missed (from the 15-minute alarm) and waits for those requests to run, all
+     * by [deadline] (epoch ms): Android allows a background broadcast about a minute. Messages
+     * not read by then are fetched next time ("since" only moves past what has run); requests
+     * already queued finish in the background.
+     */
+    fun catchUp(deadline: Long) {
         if (!::app.isInitialized) return
         val (topic, _) = creds()
         val since = prefs().getString("since", null) ?: "10m"
         held = false
-        val c = open("$topic/json?poll=1&since=$since", 15_000)
+        fun left() = (deadline - System.currentTimeMillis()).coerceIn(1L, 15_000L).toInt()
+        val c = open("$topic/json?poll=1&since=$since", left(), left())
         val queued = ArrayList<java.util.concurrent.Future<*>>()
         try {
-            if (c.responseCode == 200) c.inputStream.bufferedReader().use { r -> r.lineSequence().forEach { line -> onLine(line)?.let { queued += it } } }
+            if (c.responseCode == 200) c.inputStream.bufferedReader().use { r ->
+                while (System.currentTimeMillis() < deadline) { val line = r.readLine() ?: break; onLine(line)?.let { queued += it } }
+            }
         } catch (e: Exception) { Log.i(TAG, "catch-up failed: ${e.message}") } finally { c.disconnect() }
-        // One deadline for all of it: Android allows a background broadcast about a minute.
-        val end = System.currentTimeMillis() + 40_000
-        for (f in queued) try { f.get(maxOf(0L, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) { }
+        for (f in queued) try { f.get(maxOf(0L, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) { }
     }
 
     /**
      * One line from ntfy. Everything runs on the one [pool] thread, in arrival order, whichever
      * path (live link or catch-up) saw it first. "since" moves on only once a request has run, so
-     * a restart mid-way runs it again (safe: each request id runs once, see [firstTime]).
+     * a restart mid-way runs it again (safe: each request id runs once, see [plan]).
      */
     private fun onLine(line: String): java.util.concurrent.Future<*>? {
         val j = try { JSONObject(line) } catch (e: Exception) { return null }
@@ -137,10 +149,11 @@ object Relay {
         val msg = j.optString("message")
         // Cheap filter before queueing: only something shaped like ours (junk can't crowd it out).
         if (!msg.startsWith("v1.") || msg.length > 4096) return null
+        val relayAt = j.optLong("time") * 1000   // when ntfy received it (its clock, not the phone's)
         synchronized(seen) {
             if (seen.containsKey(id)) return null
             seen[id] = true
-            return try { pool.submit { try { handle(msg) } finally { advance(id) } } }
+            return try { pool.submit { try { handle(msg, relayAt) } finally { advance(id) } } }
             catch (e: java.util.concurrent.RejectedExecutionException) { seen.remove(id); held = true; null }   // full: hold "since" so it's fetched again
         }
     }
@@ -148,42 +161,77 @@ object Relay {
     @Volatile private var held = false
     private fun advance(id: String) { if (!held) prefs().edit().putString("since", id).apply() }
 
-    private fun handle(sealed: String) {
+    private fun handle(sealed: String, relayAt: Long) {
         val (topic, key) = creds()
         val plain = RelayCrypto.open(key, sealed) ?: return   // not ours: ignore
         try {
             val q = JSONObject(plain)
             val id = q.optString("id").takeIf { it.matches(Regex("[a-z0-9]{6,24}")) } ?: return
-            val age = System.currentTimeMillis() - q.optLong("t")
             val method = q.optString("m", "GET").uppercase()
             val path = q.optString("p")
             val write = path == "/api/settings" && method == "POST"
-            // Too old to act on (a 9am "turn on" shouldn't run at noon), or from the future.
-            if (age > (if (write) 12 * 3600_000L else 3 * 60_000L) || age < -10 * 60_000L) return
-            // Each request runs once, even if someone re-posts the same sealed text (kept across restarts).
-            if (!firstTime(id, q.optLong("t"))) return
-            val res = ControlServer.relayRoute(method, path, q.optString("b"))
-            if (age > 2 * 60_000L || q.optBoolean("nr")) return   // the phone stopped waiting long ago / wants no answer
-            val reply = JSONObject().put("id", id).put("s", res.status).put("b", String(res.body, Charsets.UTF_8)).toString()
-            for (piece in RelayCrypto.pieces(id, RelayCrypto.seal(key, reply))) post("$topic-r", piece)
+            val nr = q.optBoolean("nr")
+            fun reply(status: Int, body: String) {
+                val r = JSONObject().put("id", id).put("s", status).put("b", body).toString()
+                for (piece in RelayCrypto.pieces(id, RelayCrypto.seal(key, r))) post("$topic-r", piece)
+            }
+            // Too old by the phone's sealed time, re-posted later (the relay's time far from the
+            // sealed one), a wrong phone clock, or already run: see Logic.relayPlan. A request that
+            // runs is recorded.
+            val plan = plan(id, q.optLong("t"), relayAt, write, nr)
+            val action = if (path == "/api/action") try { JSONObject(q.optString("b")).optString("do") } catch (e: Exception) { null } else null
+            val keep = Logic.rememberRelay(method, path, action, plan.verdict)
+            if (plan.verdict != Logic.Verdict.RUN) {
+                Log.i(TAG, "Refused $method $path: ${plan.verdict}")
+                if (keep) remember(path, "rejected", plan.refusal ?: "")
+                plan.refusalStatus?.let { st ->
+                    val clock = plan.verdict == Logic.Verdict.CLOCK
+                    if (!clock || clockReplies.allow(id, System.currentTimeMillis()))
+                        reply(st, JSONObject().put("error", if (clock) "clock" else "too old").toString())
+                }
+                return
+            }
+            val madeAt = plan.orderAt   // for ordering against changes made on the box
+            val res = ControlServer.relayRoute(method, path, q.optString("b"), madeAt)
+            val body = String(res.body, Charsets.UTF_8)
+            if (keep) {
+                // Settings changed on the box since this was sent were left alone (see ControlServer).
+                val skipped = try { JSONObject(body).optJSONArray("notApplied") } catch (e: Exception) { null }
+                when {
+                    res.status >= 400 -> remember(path, "rejected", body.take(120))
+                    skipped != null && skipped.length() > 0 -> remember(path, "partly applied", "changed on the TV since: " + ControlCore.strings(skipped).joinToString(", ").take(120))
+                    write -> remember(path, "applied", "")
+                }
+            }
+            if (!plan.answerAfterRun) return   // the phone stopped waiting long ago / wants no answer
+            reply(res.status, String(res.body, Charsets.UTF_8))
         } catch (e: Throwable) { Log.w(TAG, "relay request failed", e) }
     }
+
+    /** The last change from away and what became of it, for the phone app ("not applied"). */
+    private fun remember(path: String, result: String, reason: String) {
+        prefs().edit().putString("last", JSONObject().put("path", path).put("result", result).put("reason", reason)
+            .put("at", System.currentTimeMillis()).toString()).apply()
+    }
+
+    fun lastResult(): JSONObject? = if (!::app.isInitialized) null else
+        try { prefs().getString("last", null)?.let { JSONObject(it) } } catch (e: Exception) { null }
 
     /**
      * Request ids already run, kept until they're too old to be accepted anyway (12 h + margin),
      * so a re-posted copy of an old request never runs twice. Kept across restarts.
      */
-    private var doneCache: JSONObject? = null
-    @Synchronized private fun firstTime(id: String, sentAt: Long): Boolean {
-        val done = doneCache ?: (try { JSONObject(prefs().getString("done", "{}")!!) } catch (e: Exception) { JSONObject() })
-        if (done.has(id)) return false
-        val cutoff = System.currentTimeMillis() - 12 * 3600_000L - 15 * 60_000L
-        val keep = JSONObject()
-        for (k in done.keys()) if (done.optLong(k) > cutoff) keep.put(k, done.optLong(k))
-        keep.put(id, sentAt)
-        doneCache = keep
-        prefs().edit().putString("done", keep.toString()).apply()   // written in the background
-        return true
+    private var doneCache: MutableMap<String, Long>? = null
+    private val clockReplies = Logic.ReplyLimiter()
+    @Synchronized private fun plan(id: String, sentAt: Long, relayAt: Long, write: Boolean, nr: Boolean): Logic.RelayPlan {
+        val done = doneCache ?: (try {
+            val j = JSONObject(prefs().getString("done", "{}")!!)
+            j.keys().asSequence().associateWith { j.optLong(it) }.toMutableMap()
+        } catch (e: Exception) { HashMap() }).also { doneCache = it }
+        val plan = Logic.relayPlan(System.currentTimeMillis(), sentAt, relayAt, write, nr, done, id)
+        if (plan.verdict == Logic.Verdict.RUN)
+            prefs().edit().putString("done", JSONObject(done as Map<*, *>).toString()).apply()   // written in the background
+        return plan
     }
 
     private fun post(topic: String, body: String) {
@@ -200,21 +248,22 @@ object Relay {
     // ------------------------------------------------------------------ while asleep
 
     fun armCatchUp(ctx: Context) {
-        val am = ctx.getSystemService(AlarmManager::class.java)
         val pi = PendingIntent.getBroadcast(ctx, 17, Intent(ctx, RelayReceiver::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         // Allowed in deep sleep (Android limits these to about one per 9 minutes, fine here).
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + CATCH_UP_MS, pi)
+        Alarms.inexact(ctx, System.currentTimeMillis() + CATCH_UP_MS, pi)
     }
 }
 
 class RelayReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        Relay.armCatchUp(ctx)
+        if (Health.safeMode) return
+        guard("relay") { Relay.armCatchUp(ctx) }
         // Live link heard from in the last minute: nothing to fetch. (Not just "connected": in deep
         // sleep the link can look open while nothing gets through.)
         if (Relay.connected && System.currentTimeMillis() - Relay.lastSeenAt < 70_000) return
         val done = goAsync()
-        Thread { try { Relay.catchUp() } finally { done.finish() } }.start()
+        val deadline = System.currentTimeMillis() + 40_000
+        Thread { try { Relay.catchUp(deadline) } catch (t: Throwable) { Log.w("JettRelay", "catch-up failed", t) } finally { done.finish() } }.start()
     }
 }

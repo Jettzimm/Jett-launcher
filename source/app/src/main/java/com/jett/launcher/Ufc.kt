@@ -25,6 +25,11 @@ object Ufc {
         val today = now.atZone(Config.ZONE).toLocalDate()
         val f = java.time.format.DateTimeFormatter.BASIC_ISO_DATE
         val json = JSONObject(Sports.httpGet("https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates=${f.format(today.minusDays(1))}-${f.format(today)}"))
+        return parse(json, now, AppSettings.bar().optInt("minutesBefore", Config.SHOW_BAR_MINUTES_BEFORE))
+    }
+
+    /** ESPN's UFC scoreboard → the numbered card to show at [now], if any (no network: unit-tested). */
+    fun parse(json: JSONObject, now: Instant, minutesBefore: Int): FightCard? {
         val events = json.optJSONArray("events") ?: return null
         for (i in 0 until events.length()) {
             val ev = events.getJSONObject(i)
@@ -34,7 +39,7 @@ object Ufc {
 
             val state = ev.optJSONObject("status")?.optJSONObject("type")?.optString("state") ?: "pre"
             val start = Instant.parse(ev.getString("date").let { if (it.length == 17) it.dropLast(1) + ":00Z" else it })
-            val soon = now.plusSeconds(AppSettings.bar().optInt("minutesBefore", Config.SHOW_BAR_MINUTES_BEFORE) * 60L)
+            val soon = now.plusSeconds(minutesBefore * 60L)
             if (state == "post" || (state == "pre" && start.isAfter(soon))) continue
 
             val comps = ev.optJSONArray("competitions")

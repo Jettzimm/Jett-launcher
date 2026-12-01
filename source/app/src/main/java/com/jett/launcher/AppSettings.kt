@@ -84,7 +84,7 @@ object AppSettings {
         .put("home", JSONObject().put("weather", true).put("appOrder", JSONArray()).put("hiddenApps", JSONArray())
             .put("sleepFrom", Config.BEDROOM_START_HOUR))
 
-    val SECTIONS = setOf("wake", "bar", "alerts", "auto", "backdrop", "night", "home")
+    val SECTIONS = ControlCore.SECTIONS
 
     @Volatile private var cache: JSONObject? = null
     /** Bumped on every change, so screens can tell when to re-read. */
@@ -96,18 +96,36 @@ object AppSettings {
         return ControlCore.merge(defaults(), stored).also { cache = it }
     }
 
-    /** Applies a change from the app (objects merge; lists and values replace) and re-plans. */
-    @Synchronized fun update(ctx: Context, patch: JSONObject): JSONObject {
+    /** Applies a change made on the box's own Wi-Fi app (objects merge; lists and values replace) and re-plans. */
+    fun update(ctx: Context, patch: JSONObject): JSONObject = update(ctx, patch, System.currentTimeMillis(), relayed = false).first
+
+    /**
+     * Applies a change made at [at] (epoch ms). A [relayed] one (from away, possibly hours late)
+     * leaves out any setting changed on the box since (see ControlCore.splitStale); those paths
+     * are returned. Every applied setting remembers when it changed, per setting.
+     */
+    @Synchronized fun update(ctx: Context, patch: JSONObject, at: Long, relayed: Boolean): Pair<JSONObject, List<String>> {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val changed = changeTimes(p)
+        val (apply, stale) = if (relayed) ControlCore.splitStale(patch, changed, minOf(at, now)) else patch to emptyList()
+        if (apply.length() == 0) return all(ctx) to stale
         val stored = try { JSONObject(p.getString("json", "{}")!!) } catch (e: Exception) { JSONObject() }
-        var next = ControlCore.merge(stored, patch)
+        val next = ControlCore.merge(stored, apply)
         next.optJSONObject("wake")?.let { next.put("wake", ControlCore.pruneOverrides(it, java.time.LocalDate.now(Config.ZONE))) }
-        p.edit().putString("json", next.toString()).apply()
+        ControlCore.recordChanges(changed, ControlCore.settingPaths(apply), at, now)
+        p.edit().putString("json", next.toString()).putString("changed", JSONObject(changed as Map<*, *>).toString()).remove("changedAt").apply()
         cache = null; version++
         val app = ctx.applicationContext
         try { WakeUp.schedule(app) } catch (e: Exception) { }
-        return all(ctx)
+        return all(ctx) to stale
     }
+
+    /** When each setting last changed (path → epoch ms), for sorting out late changes from away. */
+    private fun changeTimes(p: android.content.SharedPreferences): MutableMap<String, Long> = try {
+        val j = JSONObject(p.getString("changed", "{}")!!)
+        j.keys().asSequence().associateWith { j.optLong(it) }.toMutableMap()
+    } catch (e: Exception) { HashMap() }
 
     // Shortcuts used around the app (defaults if called before start-up finished).
     fun section(name: String): JSONObject =

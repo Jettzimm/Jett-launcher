@@ -56,8 +56,7 @@ object Updater {
         val pi = PendingIntent.getBroadcast(ctx, 7, Intent(ctx, UpdateAlarmReceiver::class.java).setAction(ACTION_CHECK),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         ctx.getSharedPreferences("alarms", Context.MODE_PRIVATE).edit().putLong("update", next.toInstant().toEpochMilli()).apply()
-        ctx.getSystemService(AlarmManager::class.java)
-            .setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.toInstant().toEpochMilli(), pi)
+        Alarms.exact(ctx, next.toInstant().toEpochMilli(), pi)
     }
 
     /**
@@ -82,22 +81,26 @@ object Updater {
                 gl.keys().forEach { k -> gl.optString(k).takeIf { it.startsWith("https://") }?.let { e.putString("gl_$k", it) } }
             }
             e.putLong("lastFeed", System.currentTimeMillis()).putBoolean("feedFailed", false)
+            Health.ok("feed")
             feed.optString("linkStyle").takeIf { it == "app" || it == "web" }?.let { e.putString("linkStyle", it) }
             val remote = feed.optInt("versionCode", 0)
             val apk = feed.optString("apk")
             val alreadyHave = remote == prefs.getInt("readyVersion", 0) && readyFile(ctx).exists()
-            if (remote > localVersion(ctx) && apk.startsWith("https://") && !alreadyHave &&
-                prefs.getInt("fails_$remote", 0) < 3) {
+            // Retry counts for versions older than this one are done with.
+            Logic.oldVersionKeys(prefs.all.keys, localVersion(ctx)).forEach { e.remove(it) }
+            if (Logic.wantUpdate(remote, localVersion(ctx), apk, alreadyHave, prefs.getInt("fails_$remote", 0))) {
                 e.putInt("wantVersion", remote).putString("wantApk", apk)
                 e.apply()
                 try { scheduleDownload(ctx) } catch (ex: Exception) { Log.w(TAG, "Couldn't queue download", ex) }
             } else e.apply()
             // Photos last and on their own, so a problem there can never block updates or codes.
-            try {
+            // (Not in safe mode: only what's needed to get a fixed version runs then.)
+            if (!Health.safeMode) try {
                 feed.optString("photos").takeIf { it.isNotEmpty() }?.let { PhotoLibrary.onFeed(ctx, it, feed.optInt("photosVersion", 0)) }
             } catch (ex: Exception) { Log.w(TAG, "Photo library check failed", ex) }
         } catch (e: Exception) {
             Log.w(TAG, "Update check failed", e)
+            Health.error("feed", e)
             // e.g. Wi-Fi not up yet right after boot: retry on the next home-screen visit.
             prefs.edit().putBoolean("feedFailed", true).putLong("feedAttempt", System.currentTimeMillis()).apply()
         }
@@ -259,7 +262,7 @@ object Updater {
 class UpdateDownloadJob : android.app.job.JobService() {
     override fun onStartJob(params: android.app.job.JobParameters): Boolean {
         Thread {
-            val ok = try { Updater.download(this) } catch (e: Exception) { false }
+            val ok = try { Updater.download(this) } catch (t: Throwable) { Log.w("JettUpdater", "Download failed", t); false }
             jobFinished(params, !ok)   // retry later on failure
         }.start()
         return true
@@ -277,28 +280,40 @@ open class UpdateReceiver : BroadcastReceiver() {
             // and alarms are live before the next power-on.
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 val prefs = ctx.getSharedPreferences("updater", Context.MODE_PRIVATE)
-                val local = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
-                if (prefs.getInt("readyVersion", 0) <= local) { Updater.readyFile(ctx).delete(); prefs.edit().remove("readyVersion").apply() }
-                Sleep.rearm(ctx); WindowAlarm.scheduleNext(ctx); Rules.scheduleNflCheck(ctx); Updater.scheduleDaily(ctx)
-                try { WakeUp.schedule(ctx) } catch (e: Exception) { }
-                HomeRestore.run(ctx)
+                guard("update cleanup") {
+                    val local = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
+                    if (prefs.getInt("readyVersion", 0) <= local) { Updater.readyFile(ctx).delete(); prefs.edit().remove("readyVersion").apply() }
+                }
+                // Each on its own: one failing must never stop the others (least of all the update check).
+                guard("update check") { Updater.scheduleDaily(ctx) }
+                guard("sleep timer") { Sleep.rearm(ctx) }
+                guard("power-on windows") { WindowAlarm.scheduleNext(ctx) }
+                guard("nfl check") { Rules.scheduleNflCheck(ctx) }
+                guard("wake plan") { WakeUp.schedule(ctx) }
+                guard("home restore") { HomeRestore.run(ctx) }
                 // Updated while the TV is off: land on home now. While on (you're watching
                 // something), it happens a few minutes after the TV next goes off.
                 // Updated while you were on the home screen (a manual install): Android briefly
                 // shows the app underneath while this one restarts; put the home screen straight back.
-                val on = ctx.getSystemService(PowerManager::class.java).isInteractive
-                if (on && prefs.getBoolean("homeWasOnTop", false)) HomeReturn.now(ctx)
-                if (!on) HomeReturn.schedule(ctx, 5_000L)
+                guard("home return") {
+                    val on = ctx.getSystemService(PowerManager::class.java).isInteractive
+                    if (on && prefs.getBoolean("homeWasOnTop", false)) HomeReturn.now(ctx)
+                    if (!on) HomeReturn.schedule(ctx, 5_000L)
+                }
                 // Fresh version: pick up the latest channel codes right away.
                 val pending = goAsync()
-                Thread { try { Updater.check(ctx) } catch (e: Exception) { } finally { pending.finish() } }.start()
+                Thread { try { Updater.check(ctx) } catch (t: Throwable) { } finally { pending.finish() } }.start()
             }
-            HomeRestore.ACTION -> HomeRestore.run(ctx)
-            HomeReturn.ACTION -> HomeReturn.run(ctx)
+            HomeRestore.ACTION -> guard("home restore") { HomeRestore.run(ctx) }
+            HomeReturn.ACTION -> guard("home return") { HomeReturn.run(ctx) }
             Updater.ACTION_CHECK, Intent.ACTION_BOOT_COMPLETED -> {
                 if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-                    Sleep.rearm(ctx); WindowAlarm.scheduleNext(ctx); try { WakeUp.schedule(ctx) } catch (e: Exception) { }
+                    guard("sleep timer") { Sleep.rearm(ctx) }
+                    guard("power-on windows") { WindowAlarm.scheduleNext(ctx) }
                 }
+                // Boot, and every day at 4am: plan the wake-ups afresh from the current schedule
+                // (so even after a long run of skipped days, or a missed alarm, the next one is set).
+                guard("wake plan") { WakeUp.schedule(ctx) }
                 val pending = goAsync()
                 Thread {
                     try {
@@ -306,8 +321,8 @@ open class UpdateReceiver : BroadcastReceiver() {
                         if (ctx.getSystemService(PowerManager::class.java).isInteractive) Updater.installIfIdleOnHome(ctx)
                         else { Updater.installIfReady(ctx); HomeReturn.run(ctx) }   // nightly backstop
                     }
-                    catch (e: Exception) { } finally {
-                        Updater.scheduleDaily(ctx); pending.finish()
+                    catch (t: Throwable) { Log.w("JettUpdater", "Daily check failed", t) } finally {
+                        guard("update check") { Updater.scheduleDaily(ctx) }; pending.finish()
                     }
                 }.start()
             }
@@ -321,7 +336,9 @@ class UpdateAlarmReceiver : UpdateReceiver()
 
 /** Install results. Not exported: only the system installer (via our PendingIntent) reaches it. */
 class InstallResultReceiver : BroadcastReceiver() {
-    override fun onReceive(ctx: Context, intent: Intent) {
+    override fun onReceive(ctx: Context, intent: Intent) = guard("install result") { onResult(ctx, intent) }
+
+    private fun onResult(ctx: Context, intent: Intent) {
         val prefs = ctx.getSharedPreferences("updater", Context.MODE_PRIVATE)
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         // Cancelled (we set it aside for later, or you pressed Back on the OK screen): keep the
@@ -376,10 +393,7 @@ object HomeReturn {
     }
 
     fun schedule(ctx: Context, delayMs: Long) {
-        val am = ctx.getSystemService(AlarmManager::class.java)
-        val at = System.currentTimeMillis() + delayMs
-        try { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi(ctx)) }
-        catch (e: SecurityException) { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi(ctx)) }
+        Alarms.exact(ctx, System.currentTimeMillis() + delayMs, pi(ctx))
     }
 
     /** TV just came on: cancel the pending return; if it never ran (Android held it), go home now. */
@@ -437,7 +451,6 @@ object HomeRestore {
         prefs.edit().putInt("restoreTries", tries + 1).apply()
         val pi = PendingIntent.getBroadcast(ctx, 9, Intent(ctx, UpdateAlarmReceiver::class.java).setAction(ACTION),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        ctx.getSystemService(AlarmManager::class.java)
-            .setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 10 * 60_000L, pi)
+        Alarms.inexact(ctx, System.currentTimeMillis() + 10 * 60_000L, pi)
     }
 }

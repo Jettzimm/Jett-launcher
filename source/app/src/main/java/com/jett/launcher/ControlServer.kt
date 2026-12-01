@@ -28,7 +28,7 @@ import java.time.ZonedDateTime
 /**
  * The phone app's back end: a small web server on the box (home Wi-Fi only, port [PORT]).
  * It serves the app itself (assets/control) and a JSON API to read and change settings and to
- * do things now (volume, channels, photos, sleep). A phone has to pair once with a 4-digit code
+ * do things now (volume, channels, photos, sleep). A phone has to pair once with a 6-digit code
  * shown on the TV, so nobody else on the Wi-Fi can drive the TV.
  */
 object ControlServer {
@@ -59,7 +59,7 @@ object ControlServer {
                             try { pool.execute { handle(s) } } catch (e: java.util.concurrent.RejectedExecutionException) { try { s.close() } catch (x: Exception) { } }
                         }
                     }
-                } catch (e: Exception) { Log.w(TAG, "Server stopped, restarting", e); Thread.sleep(5000) }
+                } catch (t: Throwable) { Log.w(TAG, "Server stopped, restarting", t); try { Thread.sleep(5000) } catch (e: InterruptedException) { } }
             }
         }, "control-server").apply { isDaemon = true }.start()
         // Make the phone's photo grid quick: small previews of every photo, made once, slowly,
@@ -75,24 +75,29 @@ object ControlServer {
     }
 
     private fun handle(s: Socket) {
-        s.use { sock ->
-            try {
-                sock.soTimeout = 5_000
-                // The whole request must arrive within 10 s (a trickling client can't hold a worker).
-                val cut = watchdog.schedule({ try { sock.close() } catch (e: Exception) { } }, 10, java.util.concurrent.TimeUnit.SECONDS)
-                val req = try { ControlCore.readRequest(sock.getInputStream()) } finally { cut.cancel(false) } ?: return
-                val res = when {
-                    !ControlCore.hostOk(req.header("host")) -> Response.text("Forbidden", 403)
-                    req.body.isNotEmpty() && ControlCore.tooDeep(req.bodyText()) -> Response.text("Bad request", 400)
-                    // Throwable: one bad request (out of memory on a photo, a bug) must never take the server down.
-                    else -> try { route(req) } catch (e: Throwable) {
-                        Log.w(TAG, "Error on ${req.path}", e); Response.json(JSONObject().put("error", "error"), 500)
-                    }
+        // The whole exchange, answer included, within 20 s: a client that stops reading can't hold
+        // one of the 6 workers for longer.
+        val all = watchdog.schedule({ try { s.close() } catch (e: Exception) { } }, 20, java.util.concurrent.TimeUnit.SECONDS)
+        try { s.use { sock -> exchange(sock) } } catch (t: Throwable) { } finally { all.cancel(false) }
+    }
+
+    private fun exchange(sock: Socket) {
+        try {
+            sock.soTimeout = 5_000
+            // The whole request must arrive within 10 s (a trickling client can't hold a worker).
+            val cut = watchdog.schedule({ try { sock.close() } catch (e: Exception) { } }, 10, java.util.concurrent.TimeUnit.SECONDS)
+            val req = try { ControlCore.readRequest(sock.getInputStream()) } finally { cut.cancel(false) } ?: return
+            val res = when {
+                !ControlCore.hostOk(req.header("host")) -> Response.text("Forbidden", 403)
+                req.body.isNotEmpty() && ControlCore.tooDeep(req.bodyText()) -> Response.text("Bad request", 400)
+                // Throwable: one bad request (out of memory on a photo, a bug) must never take the server down.
+                else -> try { route(req) } catch (e: Throwable) {
+                    Log.w(TAG, "Error on ${req.path}", e); Response.json(JSONObject().put("error", "error"), 500)
                 }
-                ControlCore.writeResponse(sock.getOutputStream(), res)
-            } catch (e: Throwable) {
-                try { ControlCore.writeResponse(sock.getOutputStream(), Response.text("Bad request", 400)) } catch (x: Exception) { }
             }
+            ControlCore.writeResponse(sock.getOutputStream(), res)
+        } catch (e: Throwable) {
+            try { ControlCore.writeResponse(sock.getOutputStream(), Response.text("Bad request", 400)) } catch (x: Exception) { }
         }
     }
 
@@ -108,8 +113,8 @@ object ControlServer {
         "/fonts/italic.ttf" to ("caption.ttf" to "font/ttf"),
     )
 
-    /** A request that came through the anywhere relay (already proven by its seal). */
-    fun relayRoute(method: String, target: String, body: String): Response {
+    /** A request that came through the anywhere relay (already proven by its seal), sent at [sentAt]. */
+    fun relayRoute(method: String, target: String, body: String, sentAt: Long = System.currentTimeMillis()): Response {
         val path = target.substringBefore('?')
         val query = target.substringAfter('?', "").split('&').filter { it.isNotEmpty() }.associate {
             java.net.URLDecoder.decode(it.substringBefore('='), "UTF-8") to java.net.URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
@@ -118,26 +123,32 @@ object ControlServer {
         if (path !in setOf("/api/state", "/api/catalog", "/api/settings", "/api/action", "/api/bar")) return Response.text("Not here", 404)
         if (body.isNotEmpty() && ControlCore.tooDeep(body)) return Response.text("Bad request", 400)
         val r = Request(method, path, query, emptyMap(), body.toByteArray(Charsets.UTF_8))
-        return try { route(r, trusted = true) } catch (e: Throwable) {
+        return try { route(r, trusted = true, sentAt = sentAt) } catch (e: Throwable) {
             Log.w(TAG, "Relay error on $path", e); Response.json(JSONObject().put("error", "error"), 500)
         }
     }
 
-    private fun route(r: Request, trusted: Boolean = false): Response {
+    private fun route(r: Request, trusted: Boolean = false, sentAt: Long = System.currentTimeMillis()): Response {
         STATIC[r.path]?.let { (asset, type) ->
             val bytes = app.assets.open(asset).use { it.readBytes() }
             val cache = if (asset.endsWith(".html")) "no-cache" else "public, max-age=604800"
             return Response(200, type, bytes, mapOf("Cache-Control" to cache))
         }
         if (r.path == "/api/ping") return Response.json(JSONObject().put("ok", true).put("name", Config.NAME).put("paired", authed(r)))
+        // Pairing only as JSON: a web page elsewhere can't send that to the box without the
+        // browser asking it first (a CORS preflight, which this server never approves).
+        if ((r.path == "/api/pair/start" || r.path == "/api/pair") && r.method == "POST" && !trusted &&
+            !ControlCore.pairingAllowed(r.header("content-type")))
+            return Response.text("JSON only", 415)
         if (r.path == "/api/pair/start" && r.method == "POST") return pairStart()
         if (r.path == "/api/pair" && r.method == "POST") return pair(r)
         if (r.path.startsWith("/api/") && !trusted && !authed(r)) return Response.json(JSONObject().put("error", "pair"), 401)
         return when (r.path) {
             "/api/remote" -> when {
                 trusted -> Response.text("Not here", 404)
-                r.method == "POST" -> { Relay.reset(); Response.json(JSONObject().put("link", Relay.link())) }
-                else -> Response.json(JSONObject().put("link", Relay.link()).put("connected", Relay.connected))
+                // Safe mode: the link still shows (and can be renewed), but the relay itself is paused.
+                r.method == "POST" -> { Relay.reset(); Response.json(JSONObject().put("link", Relay.link()).put("paused", !Relay.running)) }
+                else -> Response.json(JSONObject().put("link", Relay.link()).put("connected", Relay.connected).put("paused", !Relay.running))
             }
             "/api/unpair" -> if (r.method == "POST") unpair(r) else Response.text("POST only", 405)
             "/api/bar" -> Response.json(MainActivity.barJson ?: JSONObject().put("label", "").put("items", JSONArray()))
@@ -146,13 +157,17 @@ object ControlServer {
             "/api/catalog" -> Response.json(catalog(withPhotos = r.query["lite"] == null))
             "/api/settings" -> if (r.method == "POST") {
                 val patch = JSONObject(r.bodyText())
-                // The main sections must stay objects (a wrong type would silently switch things off).
-                for (k in patch.keys()) if (k in AppSettings.SECTIONS && patch.get(k) !is JSONObject) return Response.text("bad $k", 400)
-                val s = AppSettings.update(app, patch)
+                // Checked before saving: a wrong type or value would silently switch things off.
+                ControlCore.settingsError(patch)?.let { return Response.text("bad $it", 400) }
+                // From away (trusted = came through the relay): settings changed on the box since it
+                // was sent are left as they are; the rest is applied.
+                val (s, stale) = AppSettings.update(app, patch, sentAt, relayed = trusted)
                 main.post { MainActivity.current?.settingsChanged() }
-                Response.json(JSONObject().put("settings", s))
+                if (stale.isNotEmpty() && stale.size == ControlCore.settingPaths(patch).size)   // none of it applied
+                    Response.json(JSONObject().put("error", "changed on the TV since").put("notApplied", JSONArray(stale)), 409)
+                else Response.json(JSONObject().put("settings", s).put("notApplied", JSONArray(stale)))
             } else Response.json(JSONObject().put("settings", AppSettings.all(app)))
-            "/api/action" -> if (r.method == "POST") action(JSONObject(r.bodyText())) else Response.text("POST only", 405)
+            "/api/action" -> if (r.method == "POST") action(JSONObject(r.bodyText()), trusted) else Response.text("POST only", 405)
             "/api/photo" -> photo(r.query["id"].orEmpty(), r.query["w"]?.toIntOrNull() ?: 480)
             "/api/now.jpg" -> MainActivity.current?.nowShowing()?.let { photo(it.first, 900) } ?: Response.text("none", 404)
             else -> Response.text("Not found", 404)
@@ -164,16 +179,14 @@ object ControlServer {
     private fun prefs() = app.getSharedPreferences("control", Context.MODE_PRIVATE)
     @Volatile private var code: String? = null
     @Volatile private var codeUntil = 0L
-    // Guessing protection: 10 wrong codes (across any number of new codes) locks pairing for
-    // 10 minutes; a new code at most every 30 s; only while the TV is on (you must see the code).
-    @Volatile private var badTries = 0
-    @Volatile private var lockedUntil = 0L
+    // Guessing protection (see Logic.PairLock): wrong codes lock pairing for a while, longer each
+    // time; a new code at most every 30 s; only while the TV is on (you must see the code).
+    private val lock = Logic.PairLock()
     @Volatile private var lastCodeAt = 0L
-    @Volatile private var lockouts = 0
 
     private fun authed(r: Request): Boolean {
-        // Header for API calls; ?k= for images (an <img> can't send headers).
-        val t = r.header("x-jett-token") ?: r.query["k"] ?: return false
+        // Header for API calls; ?k= for images only (an <img> can't send headers).
+        val t = ControlCore.token(r.path, r.header("x-jett-token"), r.query["k"]) ?: return false
         return t.length >= 20 && t in prefs().getStringSet("tokens", emptySet()).orEmpty()
     }
 
@@ -181,14 +194,14 @@ object ControlServer {
         val now = System.currentTimeMillis()
         val tvOn = app.getSystemService(PowerManager::class.java).isInteractive
         if (!tvOn) return Response.json(JSONObject().put("error", "tvoff").put("tvOn", false), 409)
-        if (now < lockedUntil) return Response.json(JSONObject().put("error", "locked"), 429)
+        if (lock.locked(now)) return Response.json(JSONObject().put("error", "locked"), 429)
         val current = code
         if (current != null && now < codeUntil) {   // a code is already up: keep showing it
             main.post { PairBanner.show(app, current) }
             return Response.json(JSONObject().put("ok", true).put("tvOn", true))
         }
         if (now - lastCodeAt < 30_000) return Response.json(JSONObject().put("error", "wait"), 429)
-        val c = String.format("%04d", rnd.nextInt(10000))
+        val c = String.format("%06d", rnd.nextInt(1_000_000))
         code = c; codeUntil = now + 3 * 60_000L; lastCodeAt = now
         main.post { PairBanner.show(app, c) }
         return Response.json(JSONObject().put("ok", true).put("tvOn", app.getSystemService(PowerManager::class.java).isInteractive))
@@ -196,20 +209,15 @@ object ControlServer {
 
     @Synchronized private fun pair(r: Request): Response {
         val now = System.currentTimeMillis()
-        if (now < lockedUntil) return Response.json(JSONObject().put("error", "locked"), 429)
+        if (lock.locked(now)) return Response.json(JSONObject().put("error", "locked"), 429)
         val given = try { JSONObject(r.bodyText()).optString("code") } catch (e: Exception) { "" }
         val c = code
         if (c == null || now > codeUntil) return Response.json(JSONObject().put("error", "expired"), 403)
         if (given != c) {
-            if (++badTries % 5 == 0) { code = null; main.post { PairBanner.hide(app) } }   // every 5 wrong: that code is burned
-            if (badTries >= 10) {
-                // Locked out, longer each time (10 min, 20, 40 … up to a day).
-                lockedUntil = now + minOf(10 * 60_000L shl lockouts, 24 * 3600_000L); lockouts = minOf(lockouts + 1, 8)
-                badTries = 0; code = null; main.post { PairBanner.hide(app) }
-            }
-            return Response.json(JSONObject().put("error", if (now < lockedUntil) "locked" else "wrong"), 403)
+            if (lock.wrong(now)) { code = null; main.post { PairBanner.hide(app) } }   // that code is burned
+            return Response.json(JSONObject().put("error", if (lock.locked(now)) "locked" else "wrong"), 403)
         }
-        code = null; badTries = 0; lockouts = 0
+        code = null; lock.success()
         val token = ByteArray(24).also { rnd.nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val set = prefs().getStringSet("tokens", emptySet()).orEmpty().toMutableSet().apply { add(token) }
         prefs().edit().putStringSet("tokens", set).apply()
@@ -275,6 +283,8 @@ object ControlServer {
                     .put("on", ev(next[ControlCore.Step.ON]))
                     .put("switch", ev(next[ControlCore.Step.SWITCH]))
                     .put("off", ev(next[ControlCore.Step.OFF]))))
+            // What's working (permissions, last successful loads): the phone warns if something's off.
+            .put("health", try { Health.json(app) } catch (t: Throwable) { JSONObject().put("error", t.toString()) })
     }
 
     private fun catalog(withPhotos: Boolean = true): JSONObject {
@@ -300,19 +310,26 @@ object ControlServer {
 
     private fun onMain(block: () -> Unit) = main.post { try { block() } catch (e: Exception) { Log.w(TAG, "action", e) } }
     /** Off the main thread (asks the TV over the network before acting). */
-    private fun bg(block: () -> Unit) = Thread { try { block() } catch (e: Exception) { Log.w(TAG, "action", e) } }.start()
+    private fun bg(block: () -> Unit) = Thread { try { block() } catch (t: Throwable) { Log.w(TAG, "action", t) } }.start()
 
     private fun goHome() = Router.openTarget(app, "home")
 
-    private fun action(a: JSONObject): Response {
+    /** [relayed]: came through the anywhere relay (some actions are home-Wi-Fi only). */
+    private fun action(a: JSONObject, relayed: Boolean): Response {
         when (a.optString("do")) {
             "volume" -> {
                 val level = a.optInt("level", -1).takeIf { it in 0..100 } ?: return Response.text("level 0–100", 400)
-                val done = SamsungTv.setVolume(app, level, waitSeconds = 8)
+                // Same queue as the wake-up's volume: the newest request wins.
+                // A few seconds' grace for the TV to say it's on. If it isn't done in 14 s the phone
+                // says "couldn't set", so the attempt is called off too (no surprise change later).
+                val job = SamsungTv.requestVolume(app, level, waitSeconds = 8, graceMs = 3_000)
+                val done = try { job.result.get(14, java.util.concurrent.TimeUnit.SECONDS) == SamsungTv.Outcome.SET }
+                    catch (e: Exception) { job.cancel(); false }
                 return ok { put("volume", if (done) level else JSONObject.NULL) }
             }
             "getVolume" -> {
-                val ip = SamsungTv.find(app)
+                // Just reading: a full network search at most every 10 minutes from here.
+                val ip = SamsungTv.find(app, scanEveryMs = 10 * 60_000L)
                 val v = ip?.let { SamsungTv.getVolume(it) }
                 val m = ip?.let { SamsungTv.getMute(it) }
                 return ok { put("volume", v ?: JSONObject.NULL); put("muted", m ?: JSONObject.NULL) }
@@ -320,7 +337,7 @@ object ControlServer {
             "key" -> {
                 val k = a.optString("key")
                 if (!k.matches(Regex("KEY_[A-Z0-9_]{2,20}"))) return Response.text("bad key", 400)
-                return ok { put("sent", SamsungTv.pressKey(app, k)) }
+                return ok { put("sent", SamsungTv.pressKey(app, k, waitSeconds = 15)) }
             }
             "home" -> onMain { goHome(); MainActivity.current?.remoteAmbient(false) }
             "game" -> {
@@ -352,8 +369,19 @@ object ControlServer {
                 }
             }
             "sleep" -> { val m = a.optInt("minutes", 0).coerceIn(0, 600); Sleep.set(app, m); onMain { MainActivity.current?.settingsChanged() } }
-            "off" -> onMain { Sleep.sleepNow(app) }
+            "off" -> {
+                // Answered at once; the turn-off itself runs in the background (asking the TV can
+                // take a while). Whether it worked shows in the box's health on the next refresh.
+                bg { Sleep.sleepNow(app, tries = 1) }   // records its own success or failure
+                return Response.json(JSONObject().put("ok", true).put("accepted", true), 202)
+            }
             "on" -> bg { WakeUp.wakeNow(app, "home", -1) }
+            "relearnTv" -> {
+                // After replacing the TV. Home Wi-Fi only: from away nobody can check the right TV is found.
+                if (relayed) return Response.text("Only on the home Wi-Fi", 403)
+                SamsungTv.relearn(app)
+                bg { SamsungTv.find(app, scanEveryMs = 0)?.let { SamsungTv.powerState(app, tries = 1) } }   // learn it now if it's on
+            }
             "tryMorning" -> {
                 // Run a morning now (today's plan, or the one sent) so you can hear it.
                 val m = ControlCore.morning(a.optJSONObject("plan")) ?: ControlCore.planFor(AppSettings.wake(), java.time.LocalDate.now(Config.ZONE))
@@ -393,7 +421,7 @@ object ControlServer {
     }
 }
 
-/** "Pair your phone: 4831", shown top-right on the TV for three minutes (doesn't take the remote). */
+/** "Pair your phone: 483 120", shown top-right on the TV for three minutes (doesn't take the remote). */
 object PairBanner {
     private var view: LinearLayout? = null
 
@@ -411,7 +439,8 @@ object PairBanner {
             text = "PAIR YOUR PHONE"; textSize = 11f; letterSpacing = 0.16f; setTextColor(0xFFE8C27A.toInt())
         })
         card.addView(TextView(ctx).apply {
-            text = code.toCharArray().joinToString("  "); textSize = 44f; setTextColor(0xFFFFFFFF.toInt())
+            text = code.chunked(3).joinToString("   ") { it.toCharArray().joinToString(" ") }   // "4 8 3   1 2 0"
+            textSize = 44f; setTextColor(0xFFFFFFFF.toInt())
             typeface = try { Typeface.Builder(ctx.assets, "clock.ttf").setFontVariationSettings("'wght' 500").build() } catch (e: Exception) { Typeface.SERIF }
             fontFeatureSettings = "'lnum'"
         })

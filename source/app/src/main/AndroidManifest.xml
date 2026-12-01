@@ -94,6 +94,14 @@
             </intent-filter>
         </receiver>
 
+        <!-- The clock or time zone changed: every alarm is planned again from the new time. -->
+        <receiver android:name=".TimeChangeReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Private targets for our own alarms (the exported ones above take system signals only). -->
         <receiver android:name=".RuleAlarmReceiver" android:exported="false" />
         <receiver android:name=".UpdateAlarmReceiver" android:exported="false" />
@@ -103,6 +111,7 @@
         <receiver android:name=".WindowAlarmReceiver" android:exported="false" />
         <receiver android:name=".WakeUpReceiver" android:exported="false" />
         <receiver android:name=".RelayReceiver" android:exported="false" />
+        <receiver android:name=".SafeModeReceiver" android:exported="false" />
         <!-- adb-only test of the wake-up (DUMP is held by the adb shell, not by apps). -->
         <receiver android:name=".WakeTestReceiver" android:exported="true" android:permission="android.permission.DUMP" />
         <receiver android:name=".VolumeTestReceiver" android:exported="true" android:permission="android.permission.DUMP" />

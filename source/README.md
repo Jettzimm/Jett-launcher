@@ -145,7 +145,7 @@ feed (no reinstall needed).
 - `Morning.kt` — the CNBC + morning-show cards (schedule in `Config.kt`).
 - `MainActivity.kt` — the screen itself and remote/focus behaviour.
 
-Build yourself on a Mac: run `curl -fsSL https://raw.githubusercontent.com/Jettzimm/jett-launcher/main/source/build-mac.sh -o ~/build-mac.sh && bash ~/build-mac.sh`
+Build yourself on a Mac: run `curl -fsSL https://raw.githubusercontent.com/Jettzimm/Jett-launcher/main/source/build-mac.sh -o ~/build-mac.sh && bash ~/build-mac.sh`
 in Terminal. It installs the tools, gets the latest code, takes the signing key from JettLauncher-source.zip,
 builds, installs on the box and runs a test wake-up. (Or: Android Studio, open this folder, Build → Build APK.)
 

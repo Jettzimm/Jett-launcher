@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the latest Jett TV launcher on this Mac and installs it on the Onn box.
 # Run it from Terminal with:
-#   curl -fsSL https://raw.githubusercontent.com/Jettzimm/jett-launcher/main/source/build-mac.sh -o ~/build-mac.sh && bash ~/build-mac.sh
+#   curl -fsSL https://raw.githubusercontent.com/Jettzimm/Jett-launcher/main/source/build-mac.sh -o ~/build-mac.sh && bash ~/build-mac.sh
 # Safe to run again: it picks up where it left off. It never uninstalls anything.
 
 BOX="${BOX:-192.168.1.250:5555}"
@@ -36,7 +36,7 @@ if [ -d "$WORK/.git" ]; then
 else
   rm -rf "$WORK"
   # Only the code folder (the photo library is several GB and isn't needed to build).
-  git clone -q --depth 1 --filter=blob:none --sparse https://github.com/Jettzimm/jett-launcher.git "$WORK" || fail "Couldn't download the code."
+  git clone -q --depth 1 --filter=blob:none --sparse https://github.com/Jettzimm/Jett-launcher.git "$WORK" || fail "Couldn't download the code."
   git -C "$WORK" sparse-checkout set source || fail "Couldn't download the code."
 fi
 SRC="$WORK/source"

@@ -100,6 +100,10 @@ APK="$SRC/app/build/outputs/apk/release/app-release.apk"
 [ -f "$APK" ] || fail "The build finished but the app file is missing."
 cp "$APK" "$HOME/Desktop/JettLauncher-$VERSION.apk"
 echo "     Built: ~/Desktop/JettLauncher-$VERSION.apk"
+if [ "${INSTALL:-1}" = "0" ]; then
+  printf '\nBuilt only (nothing was sent to the TV). When you are ready, run the same command without INSTALL=0.\n'
+  exit 0
+fi
 
 # ---------------------------------------------------------------- 5. install
 say "5/6  Installing on the TV box ($BOX)… make sure the TV is on."

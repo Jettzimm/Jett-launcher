@@ -47,7 +47,22 @@ echo "     Latest version: $VERSION"
 say "3/6  Finding your signing key (from JettLauncher-source.zip)…"
 if [ ! -f "$SRC/jett.keystore" ] || [ ! -f "$SRC/keystore.properties" ]; then
   ZIP=""
-  for d in "$HOME/Library/Mobile Documents/com~apple~CloudDocs" "$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents"; do
+  # Anywhere on this Mac (Spotlight): an unzipped copy of the key, or any zip that holds it.
+  while IFS= read -r ks; do
+    case "$ks" in "$WORK"/*) continue ;; esac
+    if [ -f "$(dirname "$ks")/keystore.properties" ]; then
+      cp "$ks" "$SRC/jett.keystore"; cp "$(dirname "$ks")/keystore.properties" "$SRC/keystore.properties"
+      sed -i '' -E 's|^storeFile=.*|storeFile=jett.keystore|' "$SRC/keystore.properties"
+      echo "     Found the key at: $(dirname "$ks")"; break
+    fi
+  done < <(mdfind -name jett.keystore 2>/dev/null)
+  if [ ! -f "$SRC/jett.keystore" ]; then
+    while IFS= read -r z; do
+      case "$z" in *.zip) unzip -l "$z" 2>/dev/null | grep -q 'jett\.keystore' && { ZIP="$z"; break; } ;; esac
+    done < <(mdfind 'kMDItemFSName == "*Jett*"c' 2>/dev/null)
+  fi
+  [ -f "$SRC/jett.keystore" ] && [ -f "$SRC/keystore.properties" ] && ZIP="(found)"
+  [ -n "$ZIP" ] || for d in "$HOME/Library/Mobile Documents/com~apple~CloudDocs" "$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents"; do
     [ -d "$d" ] || continue
     ZIP="$(find "$d" -maxdepth 4 -name 'JettLauncher-source*.zip' 2>/dev/null | head -1)"
     [ -n "$ZIP" ] && break
@@ -61,7 +76,9 @@ if [ ! -f "$SRC/jett.keystore" ] || [ ! -f "$SRC/keystore.properties" ]; then
     read -r ZIP < /dev/tty
     ZIP="${ZIP%\'}"; ZIP="${ZIP#\'}"; ZIP="${ZIP//\\ / }"; ZIP="$(echo "$ZIP" | sed 's/[[:space:]]*$//')"
   fi
-  [ -f "$ZIP" ] || fail "That isn't a file: $ZIP"
+fi
+if [ ! -f "$SRC/jett.keystore" ] || [ ! -f "$SRC/keystore.properties" ]; then
+  [ -f "$ZIP" ] || fail "No signing key found on this Mac (looked everywhere Spotlight can see). Tell Claude: it can set up a fresh key instead."
   echo "     Using: $ZIP"
   TMP="$(mktemp -d)"
   unzip -q -o "$ZIP" -d "$TMP" || fail "Couldn't open the zip."
